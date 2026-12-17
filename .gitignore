@@ -1,0 +1,5 @@
+target
+*.log
+/data
+/checkpoints
+.DS_Store

@@ -1,0 +1,49 @@
+[package]
+name = "esper-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "A GPU-powered MCTS + neural network UCI chess engine, compatible with Leela Chess Zero networks"
+
+[workspace]
+members = [".", "trainer"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.lints.clippy]
+collapsible_if = "allow"
+explicit_counter_loop = "allow"
+manual_is_multiple_of = "allow"
+
+[lints]
+workspace = true
+
+[lib]
+name = "esper_gpu"
+
+[[bin]]
+name = "esper-gpu"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+flate2 = "1"
+half = "2"
+matrixmultiply = "0.3"
+parking_lot = "0.12"
+pollster = "0.4"
+prost = "0.14"
+rayon = "1"
+shakmaty = "0.30"
+shakmaty-syzygy = "0.28"
+wgpu = "30.0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1
+
+[profile.dev]
+opt-level = 2

@@ -1,0 +1,607 @@
+//! The search tree: selection, expansion and backup.
+//!
+//! Workers hold the tree lock only while walking or updating it. Everything slow (replaying
+//! moves, encoding, the network) happens in `extend` and the backend, outside the lock.
+use super::cache::{Cache, Eval};
+use super::params::Params;
+use crate::chess::{History, Move};
+use crate::nn::{Evals, Planes, encode, policy::policy_index};
+use crate::syzygy::Tablebases;
+use crate::util::Rng;
+use std::sync::Arc;
+
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub struct Edge {
+    pub p: f32,
+    pub child: u32,
+    pub mv: Move,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum State {
+    /// Created but without known moves; waiting for (or undergoing) evaluation.
+    Leaf,
+    Expanded,
+    /// Game over, or the value was proven from the children.
+    Terminal,
+    /// Result from an endgame tablebase.
+    Tablebase,
+    /// Repeats a position of the current line. A draw for this search, but not a proven one.
+    TwoFold,
+}
+
+/// Values are from the point of view of the player who moved into the node.
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub wl: f64,
+    pub d: f32,
+    /// Expected remaining plies.
+    pub m: f32,
+    pub n: u32,
+    /// Visits that were started but not backed up yet.
+    pub n_in_flight: u32,
+    edges: u32,
+    num_edges: u8,
+    pub state: State,
+    /// Proven bounds on the value.
+    pub lower: i8,
+    pub upper: i8,
+}
+
+impl Node {
+    const NEW: Node = Node {
+        wl: 0.0,
+        d: 0.0,
+        m: 0.0,
+        n: 0,
+        n_in_flight: 0,
+        edges: 0,
+        num_edges: 0,
+        state: State::Leaf,
+        lower: -1,
+        upper: 1,
+    };
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.state, State::Terminal | State::Tablebase | State::TwoFold)
+    }
+    /// The game-theoretic value if it is proven.
+    pub fn proven(&self) -> Option<i8> {
+        (self.lower == self.upper).then_some(self.lower)
+    }
+    pub fn q(&self, draw_score: f32) -> f32 {
+        self.wl as f32 + draw_score * self.d
+    }
+}
+
+/// A started visit: the nodes from the root down to the leaf and the moves between them.
+#[derive(Default)]
+pub struct Visit {
+    pub path: Vec<u32>,
+    pub moves: Vec<Move>,
+}
+
+/// What `extend` found out about a leaf.
+pub enum Outcome {
+    /// Value for the player who moved into the leaf.
+    Terminal {
+        wl: i8,
+        state: State,
+    },
+    Cached(Arc<Eval>),
+    NeedsEval {
+        planes: Box<Planes>,
+        moves: Vec<(Move, u16)>,
+        key: u64,
+    },
+}
+
+pub struct Tree {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    pub root: u32,
+    pub history: History,
+    /// Root moves the search may play; empty means all.
+    pub root_moves: Vec<Move>,
+    /// Visits that ended at a node someone else is evaluating. They stay in flight until the
+    /// batch is done, which steers the rest of the batch elsewhere.
+    collisions: Vec<Vec<u32>>,
+    pub depth_sum: u64,
+    pub visits: u64,
+    pub max_depth: usize,
+}
+
+impl Tree {
+    pub fn new(history: History) -> Tree {
+        Tree {
+            nodes: vec![Node::NEW],
+            edges: Vec::new(),
+            root: 0,
+            history,
+            root_moves: Vec::new(),
+            collisions: Vec::new(),
+            depth_sum: 0,
+            visits: 0,
+            max_depth: 0,
+        }
+    }
+
+    pub fn node(&self, i: u32) -> &Node {
+        &self.nodes[i as usize]
+    }
+    pub fn root_node(&self) -> &Node {
+        self.node(self.root)
+    }
+    pub fn edges(&self, i: u32) -> &[Edge] {
+        let n = self.node(i);
+        &self.edges[n.edges as usize..][..n.num_edges as usize]
+    }
+    pub fn child(&self, e: &Edge) -> Option<&Node> {
+        (e.child != NONE).then(|| self.node(e.child))
+    }
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+    pub fn memory(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>() + self.edges.capacity() * size_of::<Edge>()
+    }
+    /// Indices are 32-bit, and an expansion needs up to 218 edges.
+    pub fn is_full(&self) -> bool {
+        self.nodes.len().max(self.edges.len()) > u32::MAX as usize - (1 << 20)
+    }
+
+    fn select(&self, i: u32, p: &Params, draw: f32) -> Option<usize> {
+        let node = self.node(i);
+        let is_root = i == self.root;
+        let edges = self.edges(i);
+        let n = node.n as f32;
+        let cpuct = p.cpuct + p.cpuct_factor * ((n + p.cpuct_base) / p.cpuct_base).ln();
+        let u_scale = cpuct * (n - 1.0).max(1.0).sqrt();
+        let parent_q = -node.q(-draw);
+        // Prefer short wins and long losses, but only in clearly decided positions.
+        let m_active = parent_q.abs() > p.moves_left_threshold && p.moves_left_max_effect > 0.0;
+
+        let (mut best, mut best_score) = (None, f32::NEG_INFINITY);
+        // Unvisited moves share one first-play value that depends on the visited policy mass, so
+        // only the one with the largest exploration term matters.
+        let (mut fresh, mut fresh_u) = (None, f32::NEG_INFINITY);
+        let mut visited_p = 0.0;
+        for (j, e) in edges.iter().enumerate() {
+            if is_root && !self.root_moves.is_empty() && !self.root_moves.contains(&e.mv) {
+                continue;
+            }
+            let Some(c) = self.child(e) else {
+                let u = u_scale * e.p;
+                if u > fresh_u {
+                    (fresh, fresh_u) = (Some(j), u);
+                }
+                // Moves are sorted by prior, so later untouched ones cannot do better.
+                if is_root { continue } else { break }
+            };
+            let u = u_scale * e.p / (1 + c.n + c.n_in_flight) as f32;
+            if c.n == 0 {
+                if u > fresh_u {
+                    (fresh, fresh_u) = (Some(j), u);
+                }
+                continue;
+            }
+            visited_p += e.p;
+            if c.upper == -1 {
+                // Proven loss: never worth a visit unless nothing else is left.
+                if best.is_none() {
+                    best = Some(j);
+                }
+                continue;
+            }
+            let q = c.q(draw);
+            let mut score = q + u;
+            if m_active {
+                let m = (p.moves_left_slope * (c.m - node.m)).clamp(-p.moves_left_max_effect, p.moves_left_max_effect);
+                let a = ((q.abs() - p.moves_left_threshold) / (1.0 - p.moves_left_threshold)).max(0.0);
+                score -= m * q.signum() * (p.moves_left_scaled * a + p.moves_left_quadratic * a * a);
+            }
+            if score > best_score {
+                (best, best_score) = (Some(j), score);
+            }
+        }
+        if let Some(j) = fresh {
+            let fpu = match p.fpu_root {
+                Some(v) if is_root => v,
+                _ => parent_q - p.fpu_reduction * visited_p.sqrt(),
+            };
+            if best.is_none() || fpu + fresh_u > best_score {
+                return Some(j);
+            }
+        }
+        best
+    }
+
+    /// Starts up to `count` visits that need an evaluation. Visits to already decided nodes are
+    /// completed on the spot.
+    pub fn gather(&mut self, p: &Params, count: usize, out: &mut Vec<Visit>) {
+        let max_collisions = (self.root_node().n as usize / p.collision_divisor + 1).min(2 * count);
+        let mut instant = 4 * count;
+        let mut started = 0;
+        while started < count && self.collisions.len() < max_collisions && instant > 0 && !self.is_full() {
+            let mut v = Visit::default();
+            let mut i = self.root;
+            let mut draw = p.draw_score;
+            loop {
+                v.path.push(i);
+                let node = &mut self.nodes[i as usize];
+                let busy = node.n_in_flight > 0;
+                node.n_in_flight += 1;
+                // The root keeps being searched even when its value is proven.
+                if node.is_terminal() && i != self.root {
+                    self.backup_decided(&v.path);
+                    instant -= 1;
+                    break;
+                }
+                if node.num_edges == 0 {
+                    if busy {
+                        self.collisions.push(v.path);
+                    } else {
+                        out.push(v);
+                        started += 1;
+                    }
+                    break;
+                }
+                let Some(j) = self.select(i, p, draw) else {
+                    // All root moves were filtered out; cannot happen with legal filters.
+                    self.cancel(&v.path);
+                    return;
+                };
+                let e = self.nodes[i as usize].edges as usize + j;
+                v.moves.push(self.edges[e].mv);
+                if self.edges[e].child == NONE {
+                    self.edges[e].child = self.nodes.len() as u32;
+                    self.nodes.push(Node::NEW);
+                }
+                i = self.edges[e].child;
+                draw = -draw;
+            }
+        }
+    }
+
+    fn cancel(&mut self, path: &[u32]) {
+        for &i in path {
+            self.nodes[i as usize].n_in_flight -= 1;
+        }
+    }
+
+    /// Releases the colliding visits collected while filling a batch.
+    pub fn release_collisions(&mut self) {
+        for path in std::mem::take(&mut self.collisions) {
+            self.cancel(&path);
+        }
+    }
+
+    pub fn collision_count(&self) -> usize {
+        self.collisions.len()
+    }
+
+    /// Abandons a started visit, e.g. after a backend failure.
+    pub fn abort(&mut self, v: &Visit) {
+        self.cancel(&v.path);
+    }
+
+    /// Completes a visit with a network evaluation.
+    pub fn apply_eval(&mut self, v: &Visit, eval: &Eval) {
+        let leaf = *v.path.last().unwrap() as usize;
+        if self.nodes[leaf].num_edges == 0 {
+            self.nodes[leaf].edges = self.edges.len() as u32;
+            self.nodes[leaf].num_edges = eval.policy.len() as u8;
+            self.nodes[leaf].state = State::Expanded;
+            self.edges.extend(eval.policy.iter().map(|&(mv, p)| Edge { p, child: NONE, mv }));
+        }
+        self.backup(&v.path, -eval.q as f64, eval.d, eval.m);
+    }
+
+    /// Completes a visit whose leaf has a known result.
+    pub fn apply_terminal(&mut self, v: &Visit, wl: i8, state: State) {
+        let leaf = *v.path.last().unwrap();
+        let parent_m = v.path.len().checked_sub(2).map_or(0.0, |i| self.node(v.path[i]).m);
+        let node = &mut self.nodes[leaf as usize];
+        node.state = state;
+        if state != State::TwoFold {
+            (node.lower, node.upper) = (wl, wl);
+        }
+        node.wl = wl as f64;
+        node.d = if wl == 0 { 1.0 } else { 0.0 };
+        // Tablebases do not know the distance to mate, so assume steady progress.
+        node.m = if state == State::Tablebase { (parent_m - 1.0).max(1.0) } else { 0.0 };
+        self.backup_decided(&v.path);
+        if state != State::TwoFold {
+            self.propagate_bounds(&v.path);
+        }
+    }
+
+    fn backup_decided(&mut self, path: &[u32]) {
+        let leaf = *self.node(*path.last().unwrap());
+        self.backup(path, leaf.wl, leaf.d, leaf.m);
+    }
+
+    fn backup(&mut self, path: &[u32], mut wl: f64, mut d: f32, mut m: f32) {
+        self.depth_sum += path.len() as u64 - 1;
+        self.visits += 1;
+        self.max_depth = self.max_depth.max(path.len() - 1);
+        for &i in path.iter().rev() {
+            let node = &mut self.nodes[i as usize];
+            node.n += 1;
+            node.n_in_flight -= 1;
+            if node.is_terminal() {
+                // Proven while this visit was under way: its exact value replaces the estimate.
+                (wl, d, m) = (node.wl, node.d, node.m);
+            }
+            let n = node.n as f64;
+            node.wl += (wl - node.wl) / n;
+            node.d += (d - node.d) / n as f32;
+            node.m += (m - node.m) / n as f32;
+            wl = -wl;
+            m += 1.0;
+        }
+    }
+
+    /// After the leaf of `path` got proven bounds, tightens its ancestors. A node whose bounds
+    /// meet becomes terminal, and its ancestors' averages are corrected accordingly.
+    fn propagate_bounds(&mut self, path: &[u32]) {
+        // Pending corrections to the sums of the next node up, in that node's perspective.
+        let (mut fix_wl, mut fix_d, mut fix_m) = (0.0f64, 0.0f64, 0.0f64);
+        let mut tighten = true;
+        for &i in path.iter().rev().skip(1) {
+            let node = *self.node(i);
+            let n = node.n.max(1) as f64;
+            let mut new = node;
+            if !node.is_terminal() {
+                new.wl += fix_wl / n;
+                new.d += (fix_d / n) as f32;
+                new.m += (fix_m / n) as f32;
+            } else {
+                // Already exact, so nothing above changes either.
+                return;
+            }
+            if tighten {
+                // Best guaranteed and best possible result for the side to move here.
+                let (mut lower, mut upper) = (-1, -1);
+                let (mut win_m, mut other_m) = (f32::INFINITY, 0.0f32);
+                for e in self.edges(i) {
+                    let Some(c) = self.child(e) else {
+                        upper = 1;
+                        continue;
+                    };
+                    lower = lower.max(c.lower);
+                    upper = upper.max(c.upper);
+                    if c.lower == 1 {
+                        win_m = win_m.min(c.m);
+                    } else {
+                        other_m = other_m.max(c.m);
+                    }
+                }
+                tighten = (-upper, -lower) != (node.lower, node.upper);
+                (new.lower, new.upper) = (-upper, -lower);
+                if lower == upper && i != self.root {
+                    new.state = State::Terminal;
+                    new.wl = -lower as f64;
+                    new.d = if lower == 0 { 1.0 } else { 0.0 };
+                    new.m = if lower == 1 { win_m } else { other_m } + 1.0;
+                }
+            }
+            (fix_wl, fix_d, fix_m) =
+                (-(new.wl - node.wl) * n, (new.d - node.d) as f64 * n, (new.m - node.m) as f64 * n);
+            self.nodes[i as usize] = new;
+            if !tighten && fix_wl == 0.0 && fix_d == 0.0 && fix_m == 0.0 {
+                return;
+            }
+        }
+    }
+
+    /// Mixes Dirichlet noise into the root priors.
+    pub fn add_root_noise(&mut self, eps: f32, alpha: f32, rng: &mut Rng) {
+        let n = *self.root_node();
+        let edges = &mut self.edges[n.edges as usize..][..n.num_edges as usize];
+        let noise: Vec<f64> = edges.iter().map(|_| rng.gamma(alpha as f64)).collect();
+        let total: f64 = noise.iter().sum();
+        if total > f64::MIN_POSITIVE {
+            for (e, x) in edges.iter_mut().zip(noise) {
+                e.p = e.p * (1.0 - eps) + eps * (x / total) as f32;
+            }
+        }
+    }
+
+    /// Root edges from best to worst: proven wins (fastest first), then by visits, then proven
+    /// losses (slowest first).
+    pub fn ranked(&self, i: u32, draw: f32) -> Vec<Edge> {
+        let mut v: Vec<Edge> = self.edges(i).to_vec();
+        if i == self.root && !self.root_moves.is_empty() {
+            v.retain(|e| self.root_moves.contains(&e.mv));
+        }
+        let key = |e: &Edge| match self.child(e) {
+            None => (1, 0.0, 0.0, e.p),
+            Some(c) => match c.proven() {
+                Some(1) => (2, -c.m as f64, 0.0, e.p),
+                Some(-1) => (0, c.m as f64, 0.0, e.p),
+                _ => (1, c.n as f64, c.q(draw), e.p),
+            },
+        };
+        v.sort_by(|a, b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    }
+
+    /// Most promising continuation below an edge.
+    pub fn line(&self, first: &Edge, max: usize) -> Vec<Move> {
+        let mut pv = vec![first.mv];
+        let mut i = first.child;
+        while i != NONE && pv.len() < max {
+            let Some(e) = self.ranked(i, 0.0).into_iter().next() else { break };
+            if self.child(&e).is_none_or(|c| c.n == 0) {
+                break;
+            }
+            pv.push(e.mv);
+            i = e.child;
+        }
+        pv
+    }
+
+    /// Plays moves at the root, keeping the matching subtree. Nothing may be in flight.
+    pub fn advance(&mut self, moves: &[Move]) {
+        let mut child = self.root;
+        for &m in moves {
+            if child != NONE {
+                child = self.edges(child).iter().find(|e| e.mv == m).map_or(NONE, |e| e.child);
+            }
+            self.history.play(m);
+        }
+        let mut next = Tree::new(self.history.clone());
+        if child != NONE {
+            // Deep lines recurse once per ply, so do not rely on the caller's stack size.
+            let old = &*self;
+            std::thread::scope(|s| {
+                let copy = || {
+                    next.nodes.clear();
+                    next.copy_from(old, child, true);
+                };
+                std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, copy).unwrap();
+            });
+        }
+        *self = next;
+    }
+
+    /// Copies a subtree. Two-fold repetitions were draws only relative to the old root, so they
+    /// become fresh leaves and their visits are taken out of every ancestor.
+    fn copy_from(&mut self, old: &Tree, i: u32, is_root: bool) -> u32 {
+        let src = *old.node(i);
+        let at = self.nodes.len() as u32;
+        let mut node = Node { n_in_flight: 0, edges: 0, num_edges: 0, ..src };
+        if src.state == State::TwoFold || (is_root && src.is_terminal() && src.num_edges == 0) {
+            self.nodes.push(Node::NEW);
+            return at;
+        }
+        if is_root && src.state == State::Terminal {
+            // Proven from its children; the root has to stay searchable.
+            node.state = State::Expanded;
+        }
+        self.nodes.push(node);
+        if src.num_edges == 0 {
+            return at;
+        }
+        node.edges = self.edges.len() as u32;
+        node.num_edges = src.num_edges;
+        self.edges.extend_from_slice(old.edges(i));
+        // Sums over all visits; what children lose, the parent loses as well.
+        let n = src.n as f64;
+        let (mut wl, mut d, mut m, mut visits) = (src.wl * n, src.d as f64 * n, src.m as f64 * n, n);
+        for j in 0..src.num_edges as usize {
+            let e = old.edges(i)[j];
+            if e.child == NONE {
+                continue;
+            }
+            let before = *old.node(e.child);
+            let c = self.copy_from(old, e.child, false);
+            let after = *self.node(c);
+            if after.n == 0 {
+                // Nothing left of it: forget the node to keep the unvisited moves at the back.
+                self.nodes.truncate(c as usize);
+                self.edges[node.edges as usize + j].child = NONE;
+            } else {
+                self.edges[node.edges as usize + j].child = c;
+            }
+            if after.n != before.n {
+                let (a, b) = (after.n as f64, before.n as f64);
+                wl -= after.wl * a - before.wl * b;
+                d += after.d as f64 * a - before.d as f64 * b;
+                m += (after.m as f64 + 1.0) * a - (before.m as f64 + 1.0) * b;
+                visits += a - b;
+            }
+        }
+        if visits != n && !src.is_terminal() {
+            let visits = visits.max(1.0);
+            node.n = visits as u32;
+            node.wl = (wl / visits).clamp(-1.0, 1.0);
+            node.d = (d / visits).clamp(0.0, 1.0) as f32;
+            node.m = (m / visits).max(0.0) as f32;
+        }
+        // Children that were removed may leave gaps; selection expects visited moves first.
+        let edges = &mut self.edges[node.edges as usize..][..node.num_edges as usize];
+        edges.sort_by_key(|e| e.child == NONE);
+        self.nodes[at as usize] = node;
+        at
+    }
+}
+
+/// Resources for finding out what a leaf is.
+pub struct Context<'a> {
+    pub params: &'a Params,
+    pub cache: &'a Cache,
+    pub tablebases: Option<&'a Tablebases>,
+    pub input_format: i32,
+}
+
+impl Context<'_> {
+    /// Replays a visit on `h`, which must be at the root position and is restored afterwards.
+    pub fn extend(&self, h: &mut History, moves: &[Move]) -> Outcome {
+        let root_ply = h.ply();
+        for &m in moves {
+            h.play(m);
+        }
+        let out = self.classify(h, moves.len());
+        h.truncate(root_ply);
+        out
+    }
+
+    fn classify(&self, h: &History, depth: usize) -> Outcome {
+        let e = h.last_entry();
+        let b = &e.board;
+        let draw = Outcome::Terminal { wl: 0, state: State::Terminal };
+        if depth > 0 {
+            if e.repetitions >= 2 || b.insufficient_material() {
+                return draw;
+            }
+            if b.rule50 >= 100 {
+                // Checkmate on the hundredth ply still counts.
+                let mate = b.in_check() && b.legal_moves().is_empty();
+                return if mate { Outcome::Terminal { wl: 1, state: State::Terminal } } else { draw };
+            }
+            if self.params.two_fold_draws && e.repetitions >= 1 && e.cycle as usize <= depth {
+                return Outcome::Terminal { wl: 0, state: State::TwoFold };
+            }
+            if let Some(wdl) = self.tablebases.and_then(|t| t.probe_wdl(b)) {
+                return Outcome::Terminal { wl: -wdl, state: State::Tablebase };
+            }
+        }
+        let key = b.key ^ ((b.rule50 as u64) << 8 | e.repetitions as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        if let Some(eval) = self.cache.get(key) {
+            return Outcome::Cached(eval);
+        }
+        let legal = b.legal_moves();
+        if legal.is_empty() {
+            return Outcome::Terminal { wl: b.in_check() as i8, state: State::Terminal };
+        }
+        let planes = Box::new(encode(self.input_format, h.entries(), self.params.fill_history));
+        let moves = legal.iter().map(|&m| (m, policy_index(b, m, planes.transform) as u16)).collect();
+        Outcome::NeedsEval { planes, moves, key }
+    }
+
+    /// Turns raw network output into priors over legal moves and stores it in the cache.
+    pub fn finish(&self, evals: &Evals, i: usize, moves: &[(Move, u16)], key: u64) -> Arc<Eval> {
+        let logits = evals.policy(i);
+        let t = 1.0 / self.params.policy_temperature;
+        let mut policy: Vec<(Move, f32)> = moves.iter().map(|&(m, j)| (m, logits[j as usize] * t)).collect();
+        let max = policy.iter().fold(f32::NEG_INFINITY, |a, x| a.max(x.1));
+        let mut sum = 0.0;
+        for x in &mut policy {
+            x.1 = (x.1 - max).exp();
+            sum += x.1;
+        }
+        policy.iter_mut().for_each(|x| x.1 /= sum);
+        policy.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let (q, d) = evals.value(i);
+        let eval = Arc::new(Eval { q, d, m: evals.moves_left(i), policy: policy.into() });
+        self.cache.put(key, eval.clone());
+        eval
+    }
+}
