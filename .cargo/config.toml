@@ -1,0 +1,4 @@
+# The trainer's CUDA bindings otherwise take the version from the installed toolkit, and refuse to
+# build with one that is missing or newer than they know. CUDA 13.0 bindings work with any 13.x.
+[env]
+CUDARC_CUDA_VERSION = "13000"

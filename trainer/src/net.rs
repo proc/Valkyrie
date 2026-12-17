@@ -1,7 +1,7 @@
 //! The trainable network: an SE-ResNet with convolutional policy, WDL and moves-left heads,
 //! and its conversion to lc0's file format.
-use crate::winograd::Winograd;
-use burn::module::{Module, Param};
+use crate::winograd::{Winograd, exact};
+use burn::module::{Module, ModuleMapper, Param};
 use burn::nn::{BatchNorm, BatchNormConfig, Initializer, Linear, LinearConfig};
 use burn::tensor::activation::{relu, sigmoid};
 use burn::tensor::{Device, Int, Tensor};
@@ -146,6 +146,17 @@ impl Model {
             moves1: LinearConfig::new(MOVES_PLANES * 64, 64).init(device),
             moves2: LinearConfig::new(64, 1).init(device),
         }
+    }
+
+    /// A copy that computes with `exact` tensors.
+    pub fn exact(self) -> Model {
+        struct Exact;
+        impl ModuleMapper for Exact {
+            fn map_float<const D: usize>(&mut self, p: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                p.map(exact)
+            }
+        }
+        self.map(&mut Exact)
     }
 
     /// `planes` is `[batch, 112, 64]`.

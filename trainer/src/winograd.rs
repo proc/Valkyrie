@@ -4,7 +4,7 @@
 //!
 //! Activations are `[64 squares, batch, channels]` throughout the network. In that layout each
 //! transform is a single product with a constant matrix and nothing ever has to be permuted.
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 
 const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const R: f32 = std::f32::consts::SQRT_2;
@@ -34,6 +34,13 @@ const A: [[f32; 6]; 4] = [
     [0.0, 0.5, 0.5, 2.0, 2.0, 0.0],
     [0.0, H / 2.0, -H / 2.0, 2.0 * R, -2.0 * R, 1.0],
 ];
+
+/// Prepares a tensor for checks that need full single precision. On CUDA, burn multiplies 32-bit
+/// matrices on tensor cores that keep only 10 bits of each mantissa (TF32). Training does not mind,
+/// and 64-bit matrices avoid it. Metal has neither.
+pub fn exact<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+    if cfg!(target_os = "macos") { t } else { t.cast(DType::F64) }
+}
 
 /// The constant matrices, kept on the device.
 pub struct Winograd {
@@ -74,6 +81,11 @@ impl Winograd {
         Winograd { input: t(input, 144, 64), kernel: t(kernel, 9, 36), output: t(output, 64, 144) }
     }
 
+    /// For use with `exact` tensors.
+    pub fn exact(self) -> Winograd {
+        Winograd { input: exact(self.input), kernel: exact(self.kernel), output: exact(self.output) }
+    }
+
     /// Same result as a convolution with stride 1 and padding 1.
     /// `x` is `[64, n, inputs]` and `weight` is `[outputs, inputs, 3, 3]`.
     pub fn conv(&self, x: Tensor<3>, weight: Tensor<4>) -> Tensor<3> {
@@ -96,12 +108,12 @@ mod tests {
     #[test]
     fn equals_a_direct_convolution() {
         let d = crate::gpu();
-        let x = Tensor::<4>::random([3, 5, 8, 8], Distribution::Normal(0.0, 1.0), &d);
-        let w = Tensor::<4>::random([7, 5, 3, 3], Distribution::Normal(0.0, 1.0), &d);
+        let x = exact(Tensor::<4>::random([3, 5, 8, 8], Distribution::Normal(0.0, 1.0), &d));
+        let w = exact(Tensor::<4>::random([7, 5, 3, 3], Distribution::Normal(0.0, 1.0), &d));
         let direct = conv2d(x.clone(), w.clone(), None, ConvOptions::new([1, 1], [1, 1], [1, 1], 1));
         let x = x.reshape([3, 5, 64]).permute([2, 0, 1]);
-        let ours = Winograd::new(&d).conv(x, w).permute([1, 2, 0]).reshape([3, 7, 8, 8]);
-        let diff = (direct - ours).abs().max().into_scalar::<f32>();
+        let ours = Winograd::new(&d).exact().conv(x, w).permute([1, 2, 0]).reshape([3, 7, 8, 8]);
+        let diff = (direct - ours).abs().max().into_data_as::<f32>().try_to_vec::<f32>().unwrap()[0];
         assert!(diff < 1e-4, "{diff}");
     }
 

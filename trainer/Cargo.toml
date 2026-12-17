@@ -16,4 +16,4 @@ valkyrie = { path = ".." }
 burn = { version = "0.22", default-features = false, features = ["std", "optim", "metal", "autodiff", "fusion", "autotune"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-burn = { version = "0.22", default-features = false, features = ["std", "optim", "vulkan", "autodiff", "fusion", "autotune"] }
+burn = { version = "0.22", default-features = false, features = ["std", "optim", "cuda", "autodiff", "fusion", "autotune"] }

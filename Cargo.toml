@@ -27,17 +27,31 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 flate2 = "1"
 half = "2"
 matrixmultiply = "0.3"
 parking_lot = "0.12"
-pollster = "0.4"
 prost = "0.14"
 rayon = "1"
 shakmaty = "0.30"
 shakmaty-syzygy = "0.28"
+
+# The GPU backend is CUDA everywhere except on macOS. The libraries are loaded at run time, so
+# building needs no CUDA toolkit.
+[target.'cfg(target_os = "macos")'.dependencies]
+pollster = "0.4"
 wgpu = "30.0.2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "cublas",
+    "dynamic-loading",
+    "cuda-13000",
+] }
 
 [profile.release]
 opt-level = 3

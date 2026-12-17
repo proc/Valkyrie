@@ -114,9 +114,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         "devices" => {
-            for (i, d) in valkyrie::nn::gpu::adapters().iter().enumerate() {
-                let info = d.get_info();
-                println!("{i}: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+            for (i, d) in valkyrie::nn::gpu::devices().iter().enumerate() {
+                println!("{i}: {d}");
             }
             Ok(())
         }

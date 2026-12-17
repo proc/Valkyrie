@@ -17,15 +17,20 @@ The engine looks for a network in the working directory, in `networks/`, and nex
 `BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz` if it is there, and otherwise the newest `.pb.gz`. Use
 `WeightsFile` to choose another, such as the much smaller and faster `networks/starter-10x128.pb.gz`.
 
+On Windows and Linux the GPU backend needs an NVIDIA GPU and, at run time, NVRTC and cuBLAS from the
+[CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads) on the library path. Building the engine needs neither.
+Without cuBLAS it still runs, several times slower. Other GPUs are only supported on macOS, through Metal;
+`--Backend=cpu` works everywhere.
+
 ## What it does
 
 **Networks.** Loads lc0 protobuf files: classical and SE residual networks, and transformers (smolgen,
 positional maps, dense embeddings, multiple heads), with classical, convolutional or attention
 policy, WDL or scalar values, and moves-left heads, in every lc0 input format.
 
-**GPU.** Runs on Metal, Vulkan and DirectX 12 through wgpu, without CUDA or Python. Kernels are
-generated for each network: Winograd convolutions, matrix products on the GPU's matrix units where
-available, 16-bit floats, and fused activations. There is a plain-CPU backend too, which doubles as the
+**GPU.** Runs on CUDA on Windows and Linux, and on Metal through wgpu on macOS, without Python. Kernels are
+generated for each network: Winograd convolutions, matrix products on the GPU's matrix units (with cuBLAS
+on CUDA), 16-bit floats, and fused activations. There is a plain-CPU backend too, which doubles as the
 reference in the tests.
 
 **Search.** PUCT with lc0's parameters, large batches with collision handling, proven wins, draws and losses
@@ -111,7 +116,9 @@ GPU, and the early-stop rule was changed slightly afterwards (+7 ± 58 Elo again
 - That network runs at roughly 300 to 400 positions/s in batches of 32 on an M1 Max when the GPU is rested, and nearer
   250 under sustained load, where lc0's Metal backend measured 210 to 350. Measure with
   `backendbench --batch=32 --seconds=8`, alternating the programs: short runs are misleading.
-- Only macOS with Metal has been run. Vulkan and DirectX 12 should work through wgpu but are untested.
+- An RTX 3090 on Windows runs that network at about 3,000 positions/s in batches of 128, and the starter network at
+  about 92,000.
+- macOS with Metal and Windows with CUDA have been run. Linux uses the same CUDA code but is untested.
 - lc0's WDL contempt is not implemented.
 
 ## Code

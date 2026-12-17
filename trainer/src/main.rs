@@ -13,7 +13,7 @@ use net::{MOVES_SCALE, Model};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use valkyrie::nn::{BackendKind, BackendOptions, NetFile, Planes, create_backend};
-use winograd::Winograd;
+use winograd::{Winograd, exact};
 
 const HELP: &str = "\
 Usage: valkyrie-trainer --data=PATH[,PATH...] --out=NET.pb.gz [options]
@@ -97,7 +97,7 @@ fn gpu() -> Device {
     #[cfg(target_os = "macos")]
     return Device::metal(Default::default());
     #[cfg(not(target_os = "macos"))]
-    return Device::vulkan(Default::default());
+    return Device::cuda(0);
 }
 
 struct Losses {
@@ -148,7 +148,8 @@ fn export(model: &Model, steps: usize, path: &Path, sample: Batch) -> Result<()>
         .collect();
     let opts = BackendOptions { kind: BackendKind::Cpu, ..Default::default() };
     let ours = create_backend(&NetFile::load(path)?, &opts)?.evaluate(&inputs)?;
-    let out = model.forward(Tensor::from_data(TensorData::new(floats, [n, 112, 64]), &gpu()), &Winograd::new(&gpu()));
+    let planes = exact(Tensor::from_data(TensorData::new(floats, [n, 112, 64]), &gpu()));
+    let out = model.exact().forward(planes, &Winograd::new(&gpu()).exact());
     let policy = out.policy.into_data_as::<f32>().try_to_vec::<f32>().unwrap();
     let value = burn::tensor::activation::softmax(out.value, 1).into_data_as::<f32>().try_to_vec::<f32>().unwrap();
     let mut worst = 0f32;
