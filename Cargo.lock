@@ -2575,33 +2575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "esper-gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "flate2",
- "half",
- "matrixmultiply",
- "parking_lot",
- "pollster",
- "prost",
- "rayon",
- "shakmaty",
- "shakmaty-syzygy",
- "wgpu",
-]
-
-[[package]]
-name = "esper-trainer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "burn",
- "esper-gpu",
-]
-
-[[package]]
 name = "etcetera"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6555,6 +6528,33 @@ dependencies = [
  "aligned-vec",
  "num-traits",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "valkyrie"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "flate2",
+ "half",
+ "matrixmultiply",
+ "parking_lot",
+ "pollster",
+ "prost",
+ "rayon",
+ "shakmaty",
+ "shakmaty-syzygy",
+ "wgpu",
+]
+
+[[package]]
+name = "valkyrie-trainer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "valkyrie",
 ]
 
 [[package]]

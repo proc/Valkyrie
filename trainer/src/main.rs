@@ -9,14 +9,14 @@ use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Device, Tensor, TensorData};
 use data::{Batch, Loader};
-use esper_gpu::nn::{BackendKind, BackendOptions, NetFile, Planes, create_backend};
 use net::{MOVES_SCALE, Model};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use valkyrie::nn::{BackendKind, BackendOptions, NetFile, Planes, create_backend};
 use winograd::Winograd;
 
 const HELP: &str = "\
-Usage: esper-trainer --data=PATH[,PATH...] --out=NET.pb.gz [options]
+Usage: valkyrie-trainer --data=PATH[,PATH...] --out=NET.pb.gz [options]
 
   --data                    folders with games, or .tar archives as published by lc0
 

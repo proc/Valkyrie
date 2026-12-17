@@ -1,10 +1,10 @@
 //! Streams shuffled training batches from directories of V6 game files.
 use anyhow::{Result, ensure};
-use esper_gpu::nn::policy::POLICY_SIZE;
-use esper_gpu::trainingdata::{Game, Record, find_games};
-use esper_gpu::util::Rng;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, sync_channel};
+use valkyrie::nn::policy::POLICY_SIZE;
+use valkyrie::trainingdata::{Game, Record, find_games};
+use valkyrie::util::Rng;
 
 /// A training record in about a kilobyte instead of eight.
 struct Sample {

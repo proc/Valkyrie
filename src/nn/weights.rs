@@ -211,7 +211,7 @@ pub const DEFAULT_NETWORK: &str = "BT4-1024x15x32h-swa-6147500-policytune-332.pb
 pub fn discover() -> Option<PathBuf> {
     let mut dirs = vec![PathBuf::from("."), PathBuf::from("networks")];
     if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
-        // target/release/esper-gpu inside the source tree also finds the tree's networks/.
+        // target/release/valkyrie inside the source tree also finds the tree's networks/.
         for dir in exe.ancestors().skip(1).take(4) {
             dirs.extend([dir.to_path_buf(), dir.join("networks")]);
         }
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn default_network_beats_newer_ones() {
-        let root = std::env::temp_dir().join(format!("esper-discover-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("valkyrie-discover-{}", std::process::id()));
         let dirs = [root.join("a"), root.join("b")];
         for d in &dirs {
             std::fs::create_dir_all(d).unwrap();

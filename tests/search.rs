@@ -1,13 +1,13 @@
 //! Search behaviour with an untrained network: everything here must hold for any weights.
-use esper_gpu::chess::{Board, Move};
-use esper_gpu::nn::backend::{Evals, NetInfo, OUT_STRIDE};
-use esper_gpu::nn::{Backend, BackendKind, BackendOptions, Planes, create_backend, random::random_net};
-use esper_gpu::search::tree::{State, Tree};
-use esper_gpu::search::{Engine, Event, Limits, MoveInfo, Params, engine::Sink};
-use esper_gpu::syzygy::Tablebases;
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use valkyrie::chess::{Board, Move};
+use valkyrie::nn::backend::{Evals, NetInfo, OUT_STRIDE};
+use valkyrie::nn::{Backend, BackendKind, BackendOptions, Planes, create_backend, random::random_net};
+use valkyrie::search::tree::{State, Tree};
+use valkyrie::search::{Engine, Event, Limits, MoveInfo, Params, engine::Sink};
+use valkyrie::syzygy::Tablebases;
 
 fn backend() -> Arc<dyn Backend> {
     static B: OnceLock<Arc<dyn Backend>> = OnceLock::new();

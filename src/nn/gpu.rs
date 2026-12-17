@@ -336,7 +336,7 @@ impl GpuBackend {
         features.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, coop);
         features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("esper-gpu"),
+            label: Some("valkyrie"),
             required_features: features,
             // SAFETY: the only experimental feature used is cooperative matrices, restricted to
             // in-bounds loads and stores of the 8x8 shapes the adapter reports.

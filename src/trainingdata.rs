@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn games_are_read_from_files_and_archives() {
-        let dir = std::env::temp_dir().join(format!("esper-data-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("valkyrie-data-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let h = History::new(Board::startpos());
         let planes = encode(1, h.entries(), FillHistory::FenOnly);

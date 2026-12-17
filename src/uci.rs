@@ -8,7 +8,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub const NAME: &str = concat!("Esper GPU ", env!("CARGO_PKG_VERSION"));
+pub const NAME: &str = concat!("Valkyrie ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScoreType {
@@ -280,7 +280,7 @@ pub fn run(mut config: Config) -> Result<()> {
         let rest: Vec<&str> = words.collect();
         let result = match cmd {
             "uci" => {
-                say(&format!("id name {NAME}\nid author the Esper authors"));
+                say(&format!("id name {NAME}\nid author the Valkyrie authors"));
                 OPTIONS.iter().for_each(|o| say(&format!("option name {o}")));
                 say("uciok");
                 Ok(())

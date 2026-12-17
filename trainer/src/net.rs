@@ -5,9 +5,9 @@ use burn::module::{Module, Param};
 use burn::nn::{BatchNorm, BatchNormConfig, Initializer, Linear, LinearConfig};
 use burn::tensor::activation::{relu, sigmoid};
 use burn::tensor::{Device, Int, Tensor};
-use esper_gpu::nn::NetFile;
-use esper_gpu::nn::policy::{POLICY_SIZE, conv_policy_map};
-use esper_gpu::nn::proto::{self, ConvBlock, Layer, Net, NetworkFormat, Weights, fmt};
+use valkyrie::nn::NetFile;
+use valkyrie::nn::policy::{POLICY_SIZE, conv_policy_map};
+use valkyrie::nn::proto::{self, ConvBlock, Layer, Net, NetworkFormat, Weights, fmt};
 
 const POLICY_PLANES: usize = 80;
 const VALUE_PLANES: usize = 32;

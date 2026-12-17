@@ -1,4 +1,4 @@
-# Esper GPU
+# Valkyrie
 
 A chess engine in the style of [Leela Chess Zero](https://lczero.org), written in Rust. A neural
 network judges positions on the GPU and a Monte Carlo tree search decides what to look at next.
@@ -9,8 +9,8 @@ includes a trainer.
 
 ```
 cargo build --release
-./target/release/esper-gpu                 # UCI engine, point your chess GUI here
-./target/release/esper-gpu bench           # search speed
+./target/release/valkyrie                 # UCI engine, point your chess GUI here
+./target/release/valkyrie bench           # search speed
 ```
 
 The engine looks for a network in the working directory, in `networks/`, and next to its binary. It uses
@@ -37,13 +37,13 @@ writes lc0-format networks.
 
 ## Commands
 
-`esper-gpu help` lists everything. All UCI options also work on the command line:
+`valkyrie help` lists everything. All UCI options also work on the command line:
 
 ```
-esper-gpu bench --WeightsFile=net.pb.gz --Backend=gpu --MinibatchSize=256
-esper-gpu backendbench                     # raw network speed by batch size
-esper-gpu describe                         # architecture of a network file
-esper-gpu match --b=stockfish --b.UCI_LimitStrength=true --b.UCI_Elo=2000 \
+valkyrie bench --WeightsFile=net.pb.gz --Backend=gpu --MinibatchSize=256
+valkyrie backendbench                     # raw network speed by batch size
+valkyrie describe                         # architecture of a network file
+valkyrie match --b=stockfish --b.UCI_LimitStrength=true --b.UCI_Elo=2000 \
                 --tc=10+0.1 --games=100 --openings=book.epd --pgn=games.pgn
 ```
 
@@ -66,16 +66,16 @@ Without a GUI, the non-UCI commands `d`, `eval` and `fen` are handy at the promp
 
 ```
 # 1. Data: either from a strong engine ...
-esper-gpu teach --engine=stockfish --games=100000 --out=data/teach
+valkyrie teach --engine=stockfish --games=100000 --out=data/teach
 #    ... or from self-play with the current network.
-esper-gpu selfplay --games=10000 --visits=400 --out=data/selfplay
+valkyrie selfplay --games=10000 --visits=400 --out=data/selfplay
 
 # 2. Train. The network is written at every fifth report; --resume continues a stopped run.
-cargo run --release -p esper-trainer -- --data=data/teach,data/selfplay \
+cargo run --release -p valkyrie-trainer -- --data=data/teach,data/selfplay \
     --out=networks/mine.pb.gz --blocks=10 --width=128 --steps=50000
 
 # 3. Compare.
-esper-gpu match --a.WeightsFile=networks/mine.pb.gz --b.WeightsFile=networks/old.pb.gz \
+valkyrie match --a.WeightsFile=networks/mine.pb.gz --b.WeightsFile=networks/old.pb.gz \
     --nodes=800 --openings=book.epd
 ```
 

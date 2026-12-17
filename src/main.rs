@@ -1,15 +1,15 @@
 //! Command line: a UCI engine by default, plus tools.
 use anyhow::{Context, Result, bail, ensure};
-use esper_gpu::chess::{Board, movegen};
-use esper_gpu::matchplay::{self, Limit, MatchOptions, Player};
-use esper_gpu::nn::{NetFile, create_backend, random::random_net};
-use esper_gpu::{selfplay, teach, tools, uci};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
+use valkyrie::chess::{Board, movegen};
+use valkyrie::matchplay::{self, Limit, MatchOptions, Player};
+use valkyrie::nn::{NetFile, create_backend, random::random_net};
+use valkyrie::{selfplay, teach, tools, uci};
 
 const HELP: &str = "\
-Usage: esper-gpu [command] [options]
+Usage: valkyrie [command] [options]
 
 Commands
   uci                     speak UCI on stdin/stdout (the default)
@@ -114,7 +114,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         "devices" => {
-            for (i, d) in esper_gpu::nn::gpu::adapters().iter().enumerate() {
+            for (i, d) in valkyrie::nn::gpu::adapters().iter().enumerate() {
                 let info = d.get_info();
                 println!("{i}: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
             }

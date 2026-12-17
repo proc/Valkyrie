@@ -1,5 +1,5 @@
 [package]
-name = "esper-gpu"
+name = "valkyrie"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -19,10 +19,10 @@ manual_is_multiple_of = "allow"
 workspace = true
 
 [lib]
-name = "esper_gpu"
+name = "valkyrie"
 
 [[bin]]
-name = "esper-gpu"
+name = "valkyrie"
 path = "src/main.rs"
 
 [dependencies]

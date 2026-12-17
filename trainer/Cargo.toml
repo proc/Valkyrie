@@ -1,5 +1,5 @@
 [package]
-name = "esper-trainer"
+name = "valkyrie-trainer"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
-esper-gpu = { path = ".." }
+valkyrie = { path = ".." }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 burn = { version = "0.22", default-features = false, features = ["std", "optim", "metal", "autodiff", "fusion", "autotune"] }

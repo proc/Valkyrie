@@ -1,4 +1,4 @@
-//! Esper GPU: an MCTS + neural network chess engine with lc0-compatible networks.
+//! Valkyrie: an MCTS + neural network chess engine with lc0-compatible networks.
 pub mod chess;
 pub mod matchplay;
 pub mod nn;

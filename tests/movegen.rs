@@ -1,7 +1,7 @@
-use esper_gpu::chess::movegen::perft;
-use esper_gpu::chess::{Board, History, history::Outcome};
-use esper_gpu::util::Rng;
 use shakmaty::{CastlingMode, Chess, Position, fen::Fen};
+use valkyrie::chess::movegen::perft;
+use valkyrie::chess::{Board, History, history::Outcome};
+use valkyrie::util::Rng;
 
 #[test]
 fn perft_known_positions() {
@@ -26,7 +26,7 @@ fn random_games_match_shakmaty() {
     let mut rng = Rng::new(7);
     for game in 0..600 {
         let start = if game % 2 == 0 {
-            esper_gpu::chess::STARTPOS
+            valkyrie::chess::STARTPOS
         } else {
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
         };

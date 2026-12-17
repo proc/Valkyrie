@@ -1,8 +1,8 @@
 //! The GPU backend must agree with the straightforward CPU implementation for every architecture.
-use esper_gpu::chess::{Board, History};
-use esper_gpu::nn::random::random_net;
-use esper_gpu::nn::{BackendKind, BackendOptions, FillHistory, Planes, create_backend, encode};
-use esper_gpu::util::Rng;
+use valkyrie::chess::{Board, History};
+use valkyrie::nn::random::random_net;
+use valkyrie::nn::{BackendKind, BackendOptions, FillHistory, Planes, create_backend, encode};
+use valkyrie::util::Rng;
 
 fn positions(format: i32, n: usize) -> Vec<Planes> {
     let mut rng = Rng::new(3);
