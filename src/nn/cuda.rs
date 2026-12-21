@@ -7,9 +7,9 @@ use super::lower::lower;
 use super::shaders::{self as kernels, Bias};
 use anyhow::{Context, Result, anyhow, ensure};
 use cudarc::cublas::{self, CudaBlas, sys as blas};
-use cudarc::driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice};
-use cudarc::driver::{DevicePtr, PushKernelArg, sys::CUevent_flags};
-use cudarc::nvrtc::{self, CompileError};
+use cudarc::driver::{self, CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice};
+use cudarc::driver::{DevicePtr, PushKernelArg, sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode}};
+use cudarc::nvrtc::{self, CompileError, CompileOptions};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,8 +34,27 @@ enum Work {
     /// Runs `[x, ceil(batch * rows / unit), z]` blocks of a kernel, with the first two swapped for
     /// one-dimensional kernels.
     Kernel { index: usize, buffers: Vec<usize>, block: (u32, u32), x: u32, unit: u32, z: u32, linear: bool },
-    /// `points` matrix products `o = x * w` with cuBLAS. `k` and `n` include padding.
-    Product { x: usize, w: usize, o: usize, points: usize, k: usize, n: usize, cap: usize },
+    /// Matrix products `o = alpha * x * wᵀ` with cuBLAS, where `w` has `n` rows of `k`. `strides` are
+    /// the distances between consecutive matrices in `w`, `x` and `o`.
+    Product { w: usize, x: usize, o: usize, n: usize, k: usize, strides: [usize; 3], count: Count, alpha: f32 },
+}
+
+enum Count {
+    /// This many products, each with all rows of the batch.
+    Fixed(usize),
+    /// A product for every position, with its own rows.
+    PerPosition,
+}
+
+/// The bias and activation that a matrix product still lacks. The kernel that reads the product
+/// next applies them if it can; otherwise a kernel of their own does.
+struct Finish {
+    bias: usize,
+    kind: Bias,
+    act: Act,
+    c4: usize,
+    rows: usize,
+    label: String,
 }
 
 struct Dispatch {
@@ -53,13 +72,59 @@ pub struct Compiler {
     pub(super) macs: f64,
     pub(super) label: String,
     cublas: bool,
+    sm: i32,
     buffers: Vec<Contents>,
     /// Calls that start each kernel, see `kernels`, and their number of buffers.
     kernels: HashMap<(String, usize), usize>,
     dispatches: Vec<Dispatch>,
+    /// Unfinished matrix products by buffer.
+    unfinished: HashMap<usize, Finish>,
 }
 
 impl Compiler {
+    /// Adds the bias to a matrix product and applies the activation, in place.
+    fn finish(&mut self, buffer: usize) {
+        if let Some(f) = self.unfinished.remove(&buffer) {
+            let index = self.kernel(kernels::finish(self.f16, f.c4, f.kind, f.act), 2);
+            let cols = if self.f16 && f.c4 % 2 == 0 { f.c4 / 2 } else { f.c4 };
+            let bx = if cols <= 8 { 8 } else if cols <= 16 { 16 } else { 32 };
+            let by = (256 / bx).min(8);
+            let x = (cols as u32).div_ceil(bx);
+            let work = Work::Kernel {
+                index,
+                buffers: vec![f.bias, buffer],
+                block: (bx, by),
+                x,
+                unit: by,
+                z: 1,
+                linear: false,
+            };
+            self.dispatches.push(Dispatch { label: f.label, rows: f.rows, work });
+        }
+    }
+
+    /// Prepares the buffers of a kernel, of which the last is the one it writes.
+    fn settle(&mut self, bufs: &[&Buffer]) -> Vec<usize> {
+        let (output, inputs) = bufs.split_last().expect("kernels have an output");
+        for b in inputs {
+            self.finish(b.0);
+        }
+        self.unfinished.remove(&output.0);
+        bufs.iter().map(|b| b.0).collect()
+    }
+
+    /// What `x` still lacks, taken out so that the kernel reading it can apply it; see `fused`.
+    fn unfinished(&mut self, x: &Buffer, usable: impl Fn(&Finish) -> bool) -> Option<Finish> {
+        if self.unfinished.get(&x.0).is_some_and(usable) { self.unfinished.remove(&x.0) } else { None }
+    }
+
+    /// Puts back what `unfinished` took, for other readers of the same product.
+    fn fused(&mut self, x: &Buffer, f: Option<Finish>) {
+        if let Some(f) = f {
+            self.unfinished.insert(x.0, f);
+        }
+    }
+
     fn push(&mut self, c: Contents) -> Buffer {
         self.buffers.push(c);
         Buffer(self.buffers.len() - 1)
@@ -125,15 +190,22 @@ impl Compiler {
         call: String,
         bufs: &[&Buffer],
         cols: usize,
-        block: (u32, u32),
+        mut block: (u32, u32),
         rows: usize,
         per: usize,
         z: usize,
     ) {
+        // Widen the shared 8x8 blocks from `lower.rs` along channels so warps coalesce reads.
+        if block == (8, 8) && per == 1 {
+            let bx = if cols <= 8 { 8 } else if cols <= 16 { 16 } else { 32 };
+            let by = (128 / bx).min(8);
+            block = (bx, by);
+        }
+        let buffers = self.settle(bufs);
         let index = self.kernel(call, bufs.len());
         let work = Work::Kernel {
             index,
-            buffers: bufs.iter().map(|b| b.0).collect(),
+            buffers,
             block,
             x: (cols as u32).div_ceil(block.0),
             unit: block.1 * per as u32,
@@ -142,14 +214,17 @@ impl Compiler {
         };
         self.dispatches.push(Dispatch { label: self.label.clone(), rows, work });
     }
+    /// Adds a 1D dispatch over `rows` items per position, `unit` to a block of `block_x` threads.
+    fn line_block(&mut self, call: String, bufs: &[&Buffer], rows: usize, unit: u32, block_x: u32) {
+        let buffers = self.settle(bufs);
+        let index = self.kernel(call, bufs.len());
+        let work = Work::Kernel { index, buffers, block: (block_x, 1), x: 1, unit, z: 1, linear: true };
+        self.dispatches.push(Dispatch { label: self.label.clone(), rows, work });
+    }
     /// Adds a 1D dispatch over `rows` items per position, `unit` to a block.
     pub(super) fn line(&mut self, call: String, bufs: &[&Buffer], rows: usize, unit: u32) {
-        let index = self.kernel(call, bufs.len());
-        let buffers = bufs.iter().map(|b| b.0).collect();
         // Blocks that handle a single item share its work between 32 threads.
-        let block = (if unit == 1 { 32 } else { unit }, 1);
-        let work = Work::Kernel { index, buffers, block, x: 1, unit, z: 1, linear: true };
-        self.dispatches.push(Dispatch { label: self.label.clone(), rows, work });
+        self.line_block(call, bufs, rows, unit, if unit == 1 { 32 } else { unit });
     }
 
     /// `points` matrices of `w(point, out, in)` as `[point][out][in]`, padded to multiples of four.
@@ -194,7 +269,11 @@ impl Compiler {
             if self.cublas { "" } else { " (portable)" }
         );
         if self.cublas {
-            let work = Work::Product { x: x.0, w: w.0, o: o.0, points, k: 4 * k4, n: 4 * n4, cap };
+            self.finish(x.0);
+            self.unfinished.remove(&o.0);
+            let (k, n) = (4 * k4, 4 * n4);
+            let strides = [n * k, cap * k, cap * n];
+            let work = Work::Product { w: w.0, x: x.0, o: o.0, n, k, strides, count: Count::Fixed(points), alpha: 1.0 };
             self.dispatches.push(Dispatch { label: self.label.clone(), rows, work });
         } else {
             let call = kernels::gemm(self.f16, k4, n4, cap);
@@ -203,7 +282,8 @@ impl Compiler {
         if let Some((b, bias)) = b {
             let zero = matches!(&self.buffers[b.0], Contents::Data(d) if d.iter().all(|&x| x == 0));
             if !zero || act != Act::None {
-                self.grid(kernels::finish(self.f16, n4, bias, act), &[b, o], n4, (8, 8), rows, 1);
+                let label = self.label.clone();
+                self.unfinished.insert(o.0, Finish { bias: b.0, kind: bias, act, c4: n4, rows, label });
             }
         }
     }
@@ -220,19 +300,66 @@ impl Compiler {
         alpha: f32,
         eps: f32,
     ) {
-        let s = kernels::norm(self.f16, c4, skip.is_some(), alpha, eps);
-        match skip {
-            Some(k) => self.line(s, &[x, params, k, o], rows, 1),
-            None => self.line(s, &[x, params, o], rows, 1),
-        }
+        let pre = self.unfinished(x, |_| true);
+        let s = kernels::norm(self.f16, c4, skip.is_some(), pre.as_ref().map(|f| (f.kind, f.act)), alpha, eps);
+        // Buffers the kernel does not use stand in for the missing ones.
+        let bias = Buffer(pre.as_ref().map_or(params.0, |f| f.bias));
+        // 8 warps (256 threads) per block, each warp normalizes one row.
+        self.line_block(s, &[x, params, skip.unwrap_or(params), &bias, o], rows, 8, 256);
+        self.fused(x, pre);
     }
 
     pub(super) fn attention(&mut self, qkv: &Buffer, bias: Option<&Buffer>, o: &Buffer, c4: usize, heads: usize) {
-        let s = kernels::attention(self.f16, c4, heads, bias.is_some());
-        match bias {
-            Some(b) => self.grid(s, &[qkv, b, o], heads, (4, 16), 64, 1),
-            None => self.grid(s, &[qkv, o], heads, (4, 16), 64, 1),
+        let d4 = c4 / heads;
+        // SM80+ Tensor Core FlashAttention for f16 heads whose width is a multiple of 16 (up to 64).
+        if self.sm >= 80 && self.f16 && self.cublas && d4 % 4 == 0 && d4 <= 16 {
+            let pre = self.unfinished(qkv, |f| f.act == Act::None && f.kind == Bias::Channel);
+            let s = kernels::attention_mma(c4, heads, bias.is_some(), pre.is_some());
+            let qkv_bias = Buffer(pre.as_ref().map_or(qkv.0, |f| f.bias));
+            let buffers = self.settle(&[qkv, bias.unwrap_or(qkv), &qkv_bias, o]);
+            let index = self.kernel(s, 4);
+            let work = Work::Kernel {
+                index,
+                buffers,
+                block: (128, 1),
+                x: heads as u32,
+                unit: 1,
+                z: 1,
+                linear: false,
+            };
+            self.dispatches.push(Dispatch { label: self.label.clone(), rows: 1, work });
+            self.fused(qkv, pre);
+            return;
         }
+        // Wide heads do not fit in a block's shared memory.
+        if kernels::attention_shared(c4, heads) > 32 << 10 {
+            let s = kernels::attention_direct(self.f16, c4, heads);
+            return match bias {
+                Some(b) => self.grid(s, &[qkv, b, o], heads, (4, 16), 64, 1),
+                None => self.grid(s, &[qkv, o], heads, (4, 16), 64, 1),
+            };
+        }
+        let pre = self.unfinished(qkv, |f| f.act == Act::None && f.kind == Bias::Channel);
+        let s = kernels::attention(self.f16, c4, heads, bias.is_some(), pre.is_some());
+        let qkv_bias = Buffer(pre.as_ref().map_or(qkv.0, |f| f.bias));
+        self.grid(s, &[qkv, bias.unwrap_or(qkv), &qkv_bias, o], heads, (1, 64), 64, 1);
+        self.fused(qkv, pre);
+    }
+
+    pub(super) fn policy_attention(&mut self, q: &Buffer, k: &Buffer, promo: &Buffer, o: &Buffer, c4: usize) {
+        if self.cublas {
+            self.finish(q.0);
+            self.finish(k.0);
+            self.unfinished.remove(&o.0);
+            let strides = [64 * 4 * c4, 64 * 4 * c4, 4 * 1072];
+            let alpha = kernels::policy_scale(c4);
+            let work =
+                Work::Product { w: k.0, x: q.0, o: o.0, n: 64, k: 4 * c4, strides, count: Count::PerPosition, alpha };
+            self.dispatches.push(Dispatch { label: self.label.clone(), rows: 64, work });
+        } else {
+            self.line(kernels::policy_moves(self.f16, c4), &[q, k, o], 1024, 64);
+        }
+        self.line_block(kernels::policy_promotions(self.f16, c4), &[q, k, promo, o], 1, 1, 64);
     }
 
     pub(super) fn output(
@@ -271,10 +398,31 @@ impl Compiler {
 
 /// Per-request buffers; several requests can be in flight while sharing the working tensors.
 struct Slot {
-    input: CudaSlice<u32>,
+    _input: CudaSlice<u32>,
     input_ptr: u64,
-    host_input: PinnedHostSlice<u32>,
-    host_output: PinnedHostSlice<f32>,
+    _host_input: PinnedHostSlice<u32>,
+    host_input_ptr: *mut u32,
+    _host_output: PinnedHostSlice<f32>,
+    host_output_ptr: *mut f32,
+    done: CudaEvent,
+}
+
+// SAFETY: Slots are exclusively owned by one thread at a time while checked out of `GpuBackend::slots`.
+unsafe impl Send for Slot {}
+
+struct SendGraph(CudaGraph);
+
+// SAFETY: `SendGraph` is stored inside `StreamState` behind `GpuBackend::stream` mutex, so every
+// access and drop is externally serialized on the same CUDA context.
+unsafe impl Send for SendGraph {}
+
+struct StreamState {
+    stream: Arc<CudaStream>,
+    cublas: Option<CudaBlas>,
+    /// Captured CUDA graphs for the network dispatches, keyed by batch size.
+    graphs: HashMap<usize, SendGraph>,
+    /// Number of times each batch size has run without a captured graph.
+    seen: HashMap<usize, u32>,
 }
 
 pub struct GpuBackend {
@@ -282,12 +430,14 @@ pub struct GpuBackend {
     name: String,
     wdl: bool,
     f16: bool,
+    small_net: bool,
     max_batch: usize,
     preferred_batch: usize,
     dispatches: Vec<Dispatch>,
     input_kernel: CudaFunction,
     kernels: Vec<CudaFunction>,
-    buffers: Vec<CudaSlice<u8>>,
+    _buffers: Vec<CudaSlice<u8>>,
+    _workspace: Option<CudaSlice<u8>>,
     /// Device addresses of `buffers`.
     pointers: Vec<u64>,
     output: usize,
@@ -296,7 +446,7 @@ pub struct GpuBackend {
     ctx: Arc<CudaContext>,
     /// Held while submitting a batch, because batches share the working tensors and must not be
     /// interleaved in the stream. There is no `CudaBlas` if the library is not installed.
-    stream: Mutex<(Arc<CudaStream>, Option<CudaBlas>)>,
+    stream: Mutex<StreamState>,
 }
 
 /// Number of NVIDIA GPUs; zero without a driver.
@@ -334,6 +484,11 @@ impl GpuBackend {
             "the NVRTC library was not found; install the CUDA 13 toolkit and make sure it is on the library path"
         );
         let ctx = CudaContext::new(index)?;
+        // SAFETY: all GPU work for this backend is serialized on a single stream and synchronized
+        // with per-slot events; disabling cudarc's automatic event tracking avoids per-launch
+        // overhead and is required for CUDA graph capture.
+        unsafe { ctx.disable_event_tracking() };
+        let (major, minor) = ctx.compute_capability()?;
         let stream = ctx.new_stream()?;
 
         let f16 = opts.kind != BackendKind::GpuF32;
@@ -346,34 +501,61 @@ impl GpuBackend {
             macs: 0.0,
             label: String::new(),
             cublas: has_cublas && opts.kind != BackendKind::GpuPortable,
+            sm: major * 10 + minor,
             buffers: vec![],
             kernels: HashMap::new(),
             dispatches: vec![],
+            unfinished: HashMap::new(),
         };
         let input_kernel = c.kernel(kernels::input(f16, IN_STRIDE), 2);
         let (tensors, output) = lower(&mut c, &graph);
         // The input kernel writes to the first buffer.
         debug_assert_eq!(tensors[0].0, 0);
 
-        let ptx = nvrtc::compile_ptx(c.source()).map_err(|e| match e {
+        let compile_opts = CompileOptions {
+            options: vec![format!("--gpu-architecture=compute_{major}{minor}"), "--use_fast_math".into()],
+            ..Default::default()
+        };
+        let ptx = nvrtc::compile_ptx_with_opts(c.source(), compile_opts).map_err(|e| match e {
             CompileError::CompileError { log, .. } => anyhow!("compiling kernels: {}", log.to_string_lossy()),
             e => anyhow!("compiling kernels: {e}"),
         })?;
         let module = ctx.load_module(ptx).context("loading kernels")?;
         let kernels =
             (0..c.kernels.len()).map(|i| module.load_function(&format!("k{i}"))).collect::<Result<Vec<_>, _>>()?;
-        let cublas = if c.cublas { Some(CudaBlas::new(stream.clone())?) } else { None };
+        let (cublas, workspace) = if c.cublas {
+            let blas_handle = CudaBlas::new(stream.clone())?;
+            // Provide a 32 MiB workspace so cuBLAS can pick faster split-K / multi-stage kernels.
+            const WORKSPACE_BYTES: usize = 32 << 20;
+            // SAFETY: workspace lives as long as `GpuBackend` and is exclusively used by this handle.
+            let ws = unsafe { stream.alloc::<u8>(WORKSPACE_BYTES) }.ok();
+            if let Some(ref ws) = ws {
+                let ptr = ws.device_ptr(&stream).0 as *mut std::ffi::c_void;
+                let _ = unsafe { blas::cublasSetWorkspace_v2(*blas_handle.handle(), ptr, WORKSPACE_BYTES) };
+            }
+            if f16 {
+                let _ = unsafe {
+                    blas::cublasSetMathMode(*blas_handle.handle(), blas::cublasMath_t::CUBLAS_TENSOR_OP_MATH)
+                };
+            }
+            (Some(blas_handle), ws)
+        } else {
+            (None, None)
+        };
 
         let mut buffers = Vec::with_capacity(c.buffers.len());
-        for b in c.buffers {
-            buffers.push(
-                match b {
-                    // SAFETY: every tensor is written before it is read.
-                    Contents::Uninit(size) => unsafe { stream.alloc::<u8>(size) },
-                    Contents::Data(d) => stream.clone_htod(&d),
-                }
-                .context("allocating GPU memory")?,
-            );
+        for (i, b) in c.buffers.iter().enumerate() {
+            let mut slice = match b {
+                // SAFETY: every tensor is written before it is read.
+                Contents::Uninit(size) => unsafe { stream.alloc::<u8>(*size) },
+                Contents::Data(d) => stream.clone_htod(d),
+            }
+            .context("allocating GPU memory")?;
+            // Zero the input tensor once so padded bucket slots stay finite.
+            if i == 0 {
+                stream.memset_zeros(&mut slice).context("clearing input buffer")?;
+            }
+            buffers.push(slice);
         }
         let pointers = buffers.iter().map(|b| b.device_ptr(&stream).0).collect();
         let slots = (0..SLOTS)
@@ -382,12 +564,20 @@ impl GpuBackend {
                 unsafe {
                     let input = stream.alloc::<u32>(cap * IN_STRIDE)?;
                     let input_ptr = input.device_ptr(&stream).0;
+                    let mut host_input = ctx.alloc_pinned(cap * IN_STRIDE)?;
+                    let host_input_ptr = host_input.as_mut_ptr()?;
+                    // Without flags, as reading write-combined memory is slow.
+                    let mut host_output = ctx.alloc_pinned_with_flags(cap * OUT_STRIDE, 0)?;
+                    let host_output_ptr = host_output.as_mut_ptr()?;
+                    let done = ctx.new_event(Some(CUevent_flags::CU_EVENT_DISABLE_TIMING))?;
                     Ok(Slot {
-                        input,
+                        _input: input,
                         input_ptr,
-                        host_input: ctx.alloc_pinned(cap * IN_STRIDE)?,
-                        // Without flags, as reading write-combined memory is slow.
-                        host_output: ctx.alloc_pinned_with_flags(cap * OUT_STRIDE, 0)?,
+                        _host_input: host_input,
+                        host_input_ptr,
+                        _host_output: host_output,
+                        host_output_ptr,
+                        done,
                     })
                 }
             })
@@ -410,24 +600,31 @@ impl GpuBackend {
             ),
             wdl: graph.wdl,
             f16,
+            small_net: c.macs < 1e8,
             max_batch: cap,
             preferred_batch: preferred_batch.min(cap),
             dispatches: c.dispatches,
             input_kernel: kernels[input_kernel].clone(),
             kernels,
-            buffers,
+            _buffers: buffers,
+            _workspace: workspace,
             pointers,
             output: output.0,
             slots: Mutex::new(slots),
             slot_free: Condvar::new(),
             ctx,
-            stream: Mutex::new((stream, cublas)),
+            stream: Mutex::new(StreamState {
+                stream,
+                cublas,
+                graphs: HashMap::new(),
+                seen: HashMap::new(),
+            }),
         })
     }
 
     /// Launches one step for `n` positions.
-    fn submit(&self, d: &Dispatch, n: usize, stream: &CudaStream, cublas: Option<&CudaBlas>) -> Result<()> {
-        let rows = n * d.rows;
+    fn submit(&self, d: &Dispatch, n_positions: usize, stream: &CudaStream, cublas: Option<&CudaBlas>) -> Result<()> {
+        let rows = n_positions * d.rows;
         match &d.work {
             Work::Kernel { index, buffers, block, x, unit, z, linear } => {
                 let mut launch = stream.launch_builder(&self.kernels[*index]);
@@ -443,40 +640,68 @@ impl GpuBackend {
                 // multiple of 64, and the others return early past the last row.
                 unsafe { launch.launch(config) }?;
             }
-            Work::Product { x, w, o, points, k, n, cap } => {
+            Work::Product { w, x, o, n, k, strides, count, alpha } => {
                 let cublas = cublas.context("cuBLAS is not loaded")?;
-                let ty = if self.f16 { blas::cudaDataType::CUDA_R_16F } else { blas::cudaDataType::CUDA_R_32F };
-                let (one, zero) = (1.0f32, 0.0f32);
+                let (ty, compute, alpha, zero) = self.cublas_types(*alpha);
                 let pointer = |b: usize| self.pointers[b] as *mut std::ffi::c_void;
                 // cuBLAS matrices are stored by columns, so all of these are transposed.
-                // SAFETY: the buffers hold `points` matrices of these sizes, and the scalars are
+                let (columns, count) = match count {
+                    Count::Fixed(points) => (rows, *points),
+                    Count::PerPosition => (d.rows, n_positions),
+                };
+                // SAFETY: the buffers hold that many matrices of these sizes, and the scalars are
                 // read from the host before the call returns, which is cuBLAS's default.
+                let algo = blas::cublasGemmAlgo_t::CUBLAS_GEMM_DFALT;
                 let status = unsafe {
-                    blas::cublasGemmStridedBatchedEx(
-                        *cublas.handle(),
-                        blas::cublasOperation_t::CUBLAS_OP_T,
-                        blas::cublasOperation_t::CUBLAS_OP_N,
-                        *n as i32,
-                        rows as i32,
-                        *k as i32,
-                        (&raw const one).cast(),
-                        pointer(*w),
-                        ty,
-                        *k as i32,
-                        (n * k) as i64,
-                        pointer(*x),
-                        ty,
-                        *k as i32,
-                        (cap * k) as i64,
-                        (&raw const zero).cast(),
-                        pointer(*o),
-                        ty,
-                        *n as i32,
-                        (cap * n) as i64,
-                        *points as i32,
-                        blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                        blas::cublasGemmAlgo_t::CUBLAS_GEMM_DFALT,
-                    )
+                    if count == 1 {
+                        blas::cublasGemmEx(
+                            *cublas.handle(),
+                            blas::cublasOperation_t::CUBLAS_OP_T,
+                            blas::cublasOperation_t::CUBLAS_OP_N,
+                            *n as i32,
+                            columns as i32,
+                            *k as i32,
+                            (&raw const alpha).cast(),
+                            pointer(*w),
+                            ty,
+                            *k as i32,
+                            pointer(*x),
+                            ty,
+                            *k as i32,
+                            (&raw const zero).cast(),
+                            pointer(*o),
+                            ty,
+                            *n as i32,
+                            compute,
+                            algo,
+                        )
+                    } else {
+                        blas::cublasGemmStridedBatchedEx(
+                            *cublas.handle(),
+                            blas::cublasOperation_t::CUBLAS_OP_T,
+                            blas::cublasOperation_t::CUBLAS_OP_N,
+                            *n as i32,
+                            columns as i32,
+                            *k as i32,
+                            (&raw const alpha).cast(),
+                            pointer(*w),
+                            ty,
+                            *k as i32,
+                            strides[0] as i64,
+                            pointer(*x),
+                            ty,
+                            *k as i32,
+                            strides[1] as i64,
+                            (&raw const zero).cast(),
+                            pointer(*o),
+                            ty,
+                            *n as i32,
+                            strides[2] as i64,
+                            count as i32,
+                            compute,
+                            algo,
+                        )
+                    }
                 };
                 status.result().map_err(|cublas::result::CublasError(e)| anyhow!("cuBLAS error: {e:?}"))?;
             }
@@ -484,9 +709,46 @@ impl GpuBackend {
         Ok(())
     }
 
+    /// The data type, accumulator type and scalars `alpha` and zero for cuBLAS. 16-bit data is
+    /// accumulated in 16 bits, as lc0 does, and the scalars have the type of the accumulator.
+    fn cublas_types(&self, alpha: f32) -> (blas::cudaDataType, blas::cublasComputeType_t, [u8; 4], [u8; 4]) {
+        if self.f16 {
+            let h = |x: f32| {
+                let b = half::f16::from_f32(x).to_bits().to_le_bytes();
+                [b[0], b[1], 0, 0]
+            };
+            (blas::cudaDataType::CUDA_R_16F, blas::cublasComputeType_t::CUBLAS_COMPUTE_16F, h(alpha), h(0.0))
+        } else {
+            let f = f32::to_le_bytes;
+            (blas::cudaDataType::CUDA_R_32F, blas::cublasComputeType_t::CUBLAS_COMPUTE_32F, f(alpha), f(0.0))
+        }
+    }
+
+    /// Batch size used for graph execution. Small networks round up to a handful of bucket sizes
+    /// so random MCTS batch sizes share captured graphs without triggering capture storms.
+    fn graph_batch(&self, n: usize) -> usize {
+        if !self.small_net {
+            return n;
+        }
+        let b = match n {
+            1 => 1,
+            2..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            33..=48 => 48,
+            49..=64 => 64,
+            65..=128 => n.next_multiple_of(16),
+            129..=256 => n.next_multiple_of(32),
+            _ => n.next_multiple_of(64),
+        };
+        b.min(self.max_batch)
+    }
+
     fn run(&self, slot: &mut Slot, batch: &[Planes]) -> Result<Evals> {
         let n = batch.len();
-        let words = &mut slot.host_input.as_mut_slice()?[..n * IN_STRIDE];
+        let gn = self.graph_batch(n);
+        // SAFETY: `slot` is exclusively checked out and sized for `self.max_batch >= n`.
+        let words = unsafe { std::slice::from_raw_parts_mut(slot.host_input_ptr, n * IN_STRIDE) };
         for (w, p) in words.chunks_mut(IN_STRIDE).zip(batch) {
             for (i, m) in p.masks.iter().enumerate() {
                 w[2 * i] = *m as u32;
@@ -494,29 +756,62 @@ impl GpuBackend {
             }
             w[224] = p.rule50.to_bits();
         }
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(slot.host_output_ptr, n * OUT_STRIDE) };
         {
-            let guard = self.stream.lock();
-            let (stream, cublas) = &*guard;
+            let mut state = self.stream.lock();
             self.ctx.bind_to_thread()?;
-            // SAFETY: the slot belongs to this request until the results below have arrived, which
-            // is after the copy and the kernel have finished.
+            // SAFETY: the slot belongs to this request until `slot.done` completes below.
             unsafe {
-                driver::result::memcpy_htod_async(slot.input_ptr, words, stream.cu_stream())?;
-                stream
+                driver::result::memcpy_htod_async(slot.input_ptr, words, state.stream.cu_stream())?;
+                state
+                    .stream
                     .launch_builder(&self.input_kernel)
-                    .arg(&slot.input)
+                    .arg(&slot.input_ptr)
                     .arg(&self.pointers[0])
                     .launch(LaunchConfig { grid_dim: (n as u32, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 })?;
             }
-            for d in &self.dispatches {
-                self.submit(d, n, stream, cublas.as_ref())?;
+            if let Some(graph) = state.graphs.get(&gn) {
+                graph.0.launch()?;
+            } else {
+                let count = state.seen.entry(gn).or_insert(0);
+                *count += 1;
+                // Capture after one warmup run so cuBLAS has initialized all per-shape state.
+                // For large networks, avoid capturing rare one-off intermediate batch sizes.
+                let hot = self.small_net || gn == 1 || gn == self.preferred_batch || gn % 16 == 0 || *count >= 8;
+                let capture = *count >= 2 && hot && state.graphs.len() < 32;
+                if capture
+                    && state.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL).is_ok()
+                {
+                    let mut ok = true;
+                    for d in &self.dispatches {
+                        if self.submit(d, gn, &state.stream, state.cublas.as_ref()).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    let captured = state.stream.end_capture(CUgraphInstantiate_flags(0));
+                    if ok && let Ok(Some(graph)) = captured {
+                        graph.launch()?;
+                        state.graphs.insert(gn, SendGraph(graph));
+                    } else {
+                        for d in &self.dispatches {
+                            self.submit(d, gn, &state.stream, state.cublas.as_ref())?;
+                        }
+                    }
+                } else {
+                    for d in &self.dispatches {
+                        self.submit(d, gn, &state.stream, state.cublas.as_ref())?;
+                    }
+                }
             }
-            // SAFETY: the output kernel writes plain floats.
-            let output = unsafe { self.buffers[self.output].transmute::<f32>(n * OUT_STRIDE) };
-            stream.memcpy_dtoh(&output.context("output buffer too small")?, &mut slot.host_output)?;
+            // SAFETY: the output kernel writes plain floats into `self.pointers[self.output]`.
+            unsafe {
+                driver::result::memcpy_dtoh_async(out_slice, self.pointers[self.output], state.stream.cu_stream())?;
+            }
+            slot.done.record(&state.stream)?;
         }
-        // This waits for the copy.
-        let data = slot.host_output.as_slice()?[..n * OUT_STRIDE].to_vec();
+        slot.done.synchronize()?;
+        let data = out_slice.to_vec();
         self.ctx.check_err()?;
         Ok(Evals::new(data, self.wdl))
     }
@@ -539,7 +834,7 @@ impl Backend for GpuBackend {
     fn profile(&self, batch: usize) -> Result<Vec<(String, f64)>> {
         let n = batch.clamp(1, self.max_batch);
         let guard = self.stream.lock();
-        let (stream, cublas) = &*guard;
+        let (stream, cublas) = (&guard.stream, &guard.cublas);
         self.ctx.bind_to_thread()?;
         let mark = || stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT));
         let mut events = vec![mark()?];

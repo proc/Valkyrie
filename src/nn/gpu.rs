@@ -355,6 +355,17 @@ impl Compiler<'_> {
         }
     }
 
+    pub(super) fn policy_attention(
+        &mut self,
+        q: &wgpu::Buffer,
+        k: &wgpu::Buffer,
+        promo: &wgpu::Buffer,
+        o: &wgpu::Buffer,
+        c4: usize,
+    ) {
+        self.line(shaders::policy_attention(self.f16, c4), &[q, k, promo, o], 1072, 64);
+    }
+
     pub(super) fn output(
         &mut self,
         policy: &wgpu::Buffer,

@@ -121,8 +121,7 @@ pub fn lower(c: &mut Compiler, g: &Graph) -> (Vec<Buffer>, Buffer) {
             }
             Op::PolicyAttention { q, k, promo } => {
                 let p = c.padded(promo, src_ch(*k));
-                let s = shaders::policy_attention(f16, src_ch(*q).div_ceil(4));
-                c.line(s, &[&bufs[*q].1, &bufs[*k].1, &p, o], 1072, 64);
+                c.policy_attention(&bufs[*q].1, &bufs[*k].1, &p, o, src_ch(*q).div_ceil(4));
             }
         }
         bufs.push(out);

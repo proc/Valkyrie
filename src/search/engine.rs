@@ -3,13 +3,14 @@
 use super::cache::Cache;
 use super::params::Params;
 use super::time::Budget;
-use super::tree::{Context, Edge, Outcome, State, Tree, Visit};
+use super::tree::{Collision, Context, Edge, Outcome, State, Tree, Visit};
 use crate::chess::{Board, Color, History, Move};
 use crate::nn::{Backend, Planes};
 use crate::syzygy::Tablebases;
 use crate::util::{Rng, fast_pool, promote_current_thread};
 use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
@@ -323,7 +324,7 @@ impl Drop for Engine {
     }
 }
 
-/// A leaf waiting for the network.
+/// A leaf waiting for the network (used by self-play).
 pub(crate) struct Pending {
     pub visit: Visit,
     pub planes: Planes,
@@ -331,21 +332,31 @@ pub(crate) struct Pending {
     pub key: u64,
 }
 
+/// A unique position queued for evaluation in a search batch.
+struct UniqueLeaf {
+    moves: Vec<(Move, u16)>,
+    key: u64,
+}
+
+/// A visit mapped to its unique position index in the current search batch.
+struct QueuedVisit {
+    visit: Visit,
+    eval_idx: usize,
+}
+
 /// Extends leaves in parallel on the Performance-core pool when there are enough of them to pay
 /// for the hand-over.
 fn extend_all(ctx: &Context, history: &History, visits: &[Visit]) -> Vec<Outcome> {
-    const CHUNK: usize = 16;
-    if visits.len() <= CHUNK {
+    const PAR_MIN: usize = 48;
+    if visits.len() < PAR_MIN {
         let mut h = history.clone();
         return visits.iter().map(|v| ctx.extend(&mut h, &v.moves)).collect();
     }
     fast_pool().install(|| {
         visits
-            .par_chunks(CHUNK)
-            .flat_map_iter(|c| {
-                let mut h = history.clone();
-                c.iter().map(|v| ctx.extend(&mut h, &v.moves)).collect::<Vec<_>>()
-            })
+            .par_iter()
+            .with_min_len(16)
+            .map_init(|| history.clone(), |h, v| ctx.extend(h, &v.moves))
             .collect()
     })
 }
@@ -395,8 +406,13 @@ impl Shared {
         /// Smaller batches at the end of the search are not worth the trouble.
         const MIN_LAST_BATCH: usize = 4;
         let batch = self.batch_size();
-        let mut pending: Vec<Pending> = Vec::with_capacity(batch);
+        let mut queued: Vec<QueuedVisit> = Vec::with_capacity(batch);
+        let mut unique: Vec<UniqueLeaf> = Vec::with_capacity(batch);
         let mut planes: Vec<Planes> = Vec::with_capacity(batch);
+        let mut batch_keys: HashMap<u64, usize> = HashMap::with_capacity(batch);
+        let mut collisions: Vec<Collision> = Vec::with_capacity(batch);
+        let mut visits: Vec<Visit> = Vec::with_capacity(batch);
+        let mut visit_pool: Vec<Visit> = Vec::with_capacity(batch);
         // At least one round always runs, so that even an immediate `stop` gets a sensible move.
         let mut first = true;
         while first || !self.stop.load(Relaxed) {
@@ -407,23 +423,25 @@ impl Shared {
             }
             let batch = batch.min(in_time.max(MIN_LAST_BATCH));
             first = false;
-            pending.clear();
+            visit_pool.extend(queued.drain(..).map(|q| q.visit));
+            unique.clear();
             planes.clear();
+            batch_keys.clear();
             // Leaves answered by the cache or the rules free up room for more, so go round again.
             for _ in 0..4 {
-                let mut visits = Vec::new();
+                visit_pool.append(&mut visits);
                 {
                     let mut t = self.tree.lock();
                     let root = t.root_node();
                     let (done, flying) = (root.n as u64, root.n_in_flight as u64);
                     // A batch that is large compared to the tree would mostly visit bad moves.
                     let mut room =
-                        batch.min(16 + done as usize / self.params.batch_divisor).saturating_sub(pending.len());
+                        batch.min(16 + done as usize / self.params.batch_divisor).saturating_sub(planes.len());
                     if let Some(limit) = self.limits.nodes {
                         room = room.min(limit.saturating_sub(done + flying) as usize);
                     }
                     if room > 0 {
-                        t.gather(&self.params, room, &mut visits);
+                        t.gather_into(&self.params, room, &mut visits, &mut collisions, &mut visit_pool);
                     }
                 }
                 if visits.is_empty() {
@@ -431,33 +449,44 @@ impl Shared {
                 }
                 let outcomes = extend_all(&ctx, &history, &visits);
                 let mut t = self.tree.lock();
-                for (visit, outcome) in visits.into_iter().zip(outcomes) {
+                for (visit, outcome) in visits.drain(..).zip(outcomes) {
                     match outcome {
                         Outcome::Terminal { wl, state } => {
                             self.tbhits.fetch_add((state == State::Tablebase) as u64, Relaxed);
                             t.apply_terminal(&visit, wl, state);
+                            visit_pool.push(visit);
                         }
-                        Outcome::Cached(e) => t.apply_eval(&visit, &e),
+                        Outcome::Cached(e) => {
+                            t.apply_eval(&visit, &e);
+                            visit_pool.push(visit);
+                        }
                         Outcome::NeedsEval { planes: p, moves, key } => {
-                            planes.push(p);
-                            pending.push(Pending { visit, planes: p, moves, key });
+                            let eval_idx = match batch_keys.get(&key) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let idx = planes.len();
+                                    planes.push(p);
+                                    unique.push(UniqueLeaf { moves, key });
+                                    batch_keys.insert(key, idx);
+                                    idx
+                                }
+                            };
+                            queued.push(QueuedVisit { visit, eval_idx });
                         }
                     }
                 }
-                if pending.len() >= batch * 3 / 4 || self.stop.load(Relaxed) {
+                if planes.len() >= batch * 3 / 4 || self.stop.load(Relaxed) {
                     break;
                 }
             }
-            if pending.is_empty() {
-                // Nothing to evaluate: either everything in reach is decided or the other
-                // workers hold all the leaves. Their completion releases the collisions.
-                let mut t = self.tree.lock();
-                if t.root_node().n_in_flight as usize == t.collision_count() {
-                    t.release_collisions();
+            if queued.is_empty() {
+                // Nothing to evaluate: release this worker's collisions immediately so we do not
+                // hold phantom virtual loss while waiting for the other workers' batches.
+                if !collisions.is_empty() {
+                    self.tree.lock().release_paths(&mut collisions);
                 }
-                drop(t);
                 self.wake();
-                std::thread::sleep(Duration::from_micros(200));
+                std::thread::sleep(Duration::from_micros(50));
                 continue;
             }
             let submitted = Instant::now();
@@ -468,24 +497,24 @@ impl Shared {
                 Ok(e) => e,
                 Err(e) => {
                     let mut t = self.tree.lock();
-                    pending.iter().for_each(|p| t.abort(&p.visit));
-                    t.release_collisions();
+                    queued.iter().for_each(|q| t.abort(&q.visit));
+                    t.release_paths(&mut collisions);
                     return Err(e);
                 }
             };
-            let finished: Vec<_> = if pending.len() > 32 {
+            let finished: Vec<_> = if unique.len() >= 64 {
                 fast_pool().install(|| {
-                    pending.par_iter().enumerate().map(|(i, p)| ctx.finish(&evals, i, &p.moves, p.key)).collect()
+                    unique.par_iter().enumerate().map(|(i, u)| ctx.finish(&evals, i, &u.moves, u.key)).collect()
                 })
             } else {
-                pending.iter().enumerate().map(|(i, p)| ctx.finish(&evals, i, &p.moves, p.key)).collect()
+                unique.iter().enumerate().map(|(i, u)| ctx.finish(&evals, i, &u.moves, u.key)).collect()
             };
             {
                 let mut t = self.tree.lock();
-                for (p, e) in pending.iter().zip(&finished) {
-                    t.apply_eval(&p.visit, e);
+                for q in &queued {
+                    t.apply_eval(&q.visit, &finished[q.eval_idx]);
                 }
-                t.release_collisions();
+                t.release_paths(&mut collisions);
             }
             self.wake();
         }

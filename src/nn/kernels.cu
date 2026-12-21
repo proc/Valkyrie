@@ -16,16 +16,36 @@ struct Ptr {
     __device__ operator T*() const { return (T*)p; }
 };
 
-__device__ float widen(ushort h) {
+__device__ __forceinline__ float widen(ushort h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
 }
-__device__ ushort narrow(float f) {
+__device__ __forceinline__ ushort narrow(float f) {
     ushort h;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
     return h;
 }
+__device__ __forceinline__ uint pack_f16x2(float lo, float hi) {
+    uint r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+__device__ __forceinline__ float2 unpack_f16x2(uint h2) {
+    return make_float2(widen((ushort)(h2 & 0xffffu)), widen((ushort)(h2 >> 16)));
+}
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void mma_m16n8k16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint a0, uint a1, uint a2, uint a3,
+    uint b0, uint b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
 
 __device__ F vec(float x) { return make_float4(x, x, x, x); }
 __device__ F load(const float4& v) { return v; }
@@ -109,8 +129,29 @@ template <class V, int C4, Bias B, Act A>
 __device__ void finish(const V* b, V* o) {
     uint c = gx(), row = gy();
     if (c >= C4) return;
-    V& v = o[row * C4 + c];
+    V& v = o[(size_t)row * C4 + c];
     store(v, act<A>(load(v) + load(b[B == Square ? (row & 63) * C4 + c : c])));
+}
+
+// Vectorized 128-bit (8 halves per thread) finish for f16 with even C4.
+template <int C4, Bias B, Act A>
+__device__ void finish_f16x8(const ushort4* __restrict__ b, ushort4* __restrict__ o) {
+    const int C8 = C4 / 2;
+    uint c = gx(), row = gy();
+    if (c >= C8) return;
+    uint4* o8 = (uint4*)(o + (size_t)row * C4);
+    const uint4* b8 = (const uint4*)(b + (B == Square ? (row & 63) * C4 : 0));
+    uint4 v = o8[c];
+    uint4 bv = b8[c];
+    float2 f0 = unpack_f16x2(v.x), b0 = unpack_f16x2(bv.x);
+    float2 f1 = unpack_f16x2(v.y), b1 = unpack_f16x2(bv.y);
+    float2 f2 = unpack_f16x2(v.z), b2 = unpack_f16x2(bv.z);
+    float2 f3 = unpack_f16x2(v.w), b3 = unpack_f16x2(bv.w);
+    v.x = pack_f16x2(act<A>(f0.x + b0.x), act<A>(f0.y + b0.y));
+    v.y = pack_f16x2(act<A>(f1.x + b1.x), act<A>(f1.y + b1.y));
+    v.z = pack_f16x2(act<A>(f2.x + b2.x), act<A>(f2.y + b2.y));
+    v.w = pack_f16x2(act<A>(f3.x + b3.x), act<A>(f3.y + b3.y));
+    o8[c] = v;
 }
 
 // Gathers 3x3 neighbourhoods: `[64][c]` to `[64][9 * c]`, so a convolution becomes a matmul.
@@ -238,46 +279,349 @@ __device__ void copy_channels(const V* x, V* o) {
     if (c < C4) o[row * TOTAL + TO + c] = x[row * SRC4 + c];
 }
 
-// Layer normalization over a row of `alpha * x + skip`. Each block of 32 threads handles one row.
-template <class V, int C4>
-__device__ void norm(float alpha, float eps, const V* x, const V* p, const V* skip, V* o) {
-    __shared__ float2 parts[32];
-    uint me = threadIdx.x;
-    size_t base = (size_t)blockIdx.x * C4;
-    auto value = [&](uint c) {
-        F v = alpha * load(x[base + c]);
-        if (skip) v += load(skip[base + c]);
-        return v;
-    };
-    float2 mine = make_float2(0, 0);
-    for (uint c = me; c < C4; c += 32) {
-        F v = value(c);
-        mine.x += sum(v);
-        mine.y += dot(v, v);
+// Layer normalization over a row of `alpha * x + skip`. Each warp handles one row via warp
+// shuffles (8 warps = 8 rows per block, zero shared memory). With PRE, `x` is a matrix product
+// that still lacks its bias and activation.
+template <class V, int C4, bool SKIP, bool PRE, Bias B, Act A>
+__device__ void norm(float alpha, float eps, const V* __restrict__ x, const V* __restrict__ p,
+                     const V* __restrict__ skip, const V* __restrict__ bias, V* __restrict__ o) {
+    uint lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint row = blockIdx.x * 8 + warp;
+    size_t base = (size_t)row * C4;
+    F mine[(C4 + 31) / 32];
+    float s1 = 0.0f, s2 = 0.0f;
+    #pragma unroll
+    for (uint c = lane, i = 0; c < C4; c += 32, i++) {
+        F v = load(x[base + c]);
+        if (PRE) v = act<A>(v + load(bias[B == Square ? (row & 63) * C4 + c : c]));
+        v = alpha * v;
+        if (SKIP) v += load(skip[base + c]);
+        mine[i] = v;
+        s1 += sum(v);
+        s2 += dot(v, v);
     }
-    parts[me] = mine;
-    __syncthreads();
-    float2 total = make_float2(0, 0);
-    for (int i = 0; i < 32; i++) {
-        total.x += parts[i].x;
-        total.y += parts[i].y;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s1 += __shfl_xor_sync(0xffffffff, s1, off);
+        s2 += __shfl_xor_sync(0xffffffff, s2, off);
     }
-    const float n = 4 * C4;
-    float mean = total.x / n;
-    float inv = 1.0f / sqrtf(fmaxf(total.y / n - mean * mean, 0.0f) + eps);
-    for (uint c = me; c < C4; c += 32) {
-        store(o[base + c], inv * (value(c) - vec(mean)) * load(p[c]) + load(p[C4 + c]));
+    const float inv_n = 1.0f / (float)(4 * C4);
+    float mean = s1 * inv_n;
+    float inv = rsqrtf(fmaxf(s2 * inv_n - mean * mean, 0.0f) + eps);
+    #pragma unroll
+    for (uint c = lane, i = 0; c < C4; c += 32, i++) {
+        store(o[base + c], inv * (mine[i] - vec(mean)) * load(p[c]) + load(p[C4 + c]));
     }
-}
-template <class V, int C4>
-__device__ void norm(float alpha, float eps, const V* x, const V* p, V* o) {
-    norm<V, C4>(alpha, eps, x, p, (const V*)0, o);
 }
 
-// Rows of `x` hold queries, keys and values. One thread computes one query: 64 logits, their
-// softmax, and the weighted values. `bias` is `[batch][head][query][key / 4]`.
+// 128-bit vectorized LayerNorm for f16 with even C4 (8 halves per load/store, 8 warps/block).
+template <int C4, bool SKIP, bool PRE, Bias B, Act A>
+__device__ void norm_f16x8(float alpha, float eps, const ushort4* __restrict__ x, const ushort4* __restrict__ p,
+                           const ushort4* __restrict__ skip, const ushort4* __restrict__ bias,
+                           ushort4* __restrict__ o) {
+    const int C8 = C4 / 2;
+    uint lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    uint row = blockIdx.x * 8 + warp;
+    size_t base = (size_t)row * C8;
+    const uint4* x8 = (const uint4*)x + base;
+    const uint4* sk8 = (const uint4*)skip + base;
+    const uint4* b8 = (const uint4*)(bias + (B == Square ? (row & 63) * C4 : 0));
+    const uint4* g8 = (const uint4*)p;
+    const uint4* bt8 = (const uint4*)(p + C4);
+    uint4* o8 = (uint4*)o + base;
+
+    F m0[(C8 + 31) / 32], m1[(C8 + 31) / 32];
+    float s1 = 0.0f, s2 = 0.0f;
+    #pragma unroll
+    for (uint c = lane, i = 0; c < C8; c += 32, i++) {
+        uint4 xv = x8[c];
+        float2 x0 = unpack_f16x2(xv.x), x1 = unpack_f16x2(xv.y);
+        float2 x2 = unpack_f16x2(xv.z), x3 = unpack_f16x2(xv.w);
+        F v0 = make_float4(x0.x, x0.y, x1.x, x1.y);
+        F v1 = make_float4(x2.x, x2.y, x3.x, x3.y);
+        if (PRE) {
+            uint4 bv = b8[c];
+            float2 b0 = unpack_f16x2(bv.x), b1 = unpack_f16x2(bv.y);
+            float2 b2 = unpack_f16x2(bv.z), b3 = unpack_f16x2(bv.w);
+            v0 = act<A>(v0 + make_float4(b0.x, b0.y, b1.x, b1.y));
+            v1 = act<A>(v1 + make_float4(b2.x, b2.y, b3.x, b3.y));
+        }
+        v0 = alpha * v0;
+        v1 = alpha * v1;
+        if (SKIP) {
+            uint4 kv = sk8[c];
+            float2 k0 = unpack_f16x2(kv.x), k1 = unpack_f16x2(kv.y);
+            float2 k2 = unpack_f16x2(kv.z), k3 = unpack_f16x2(kv.w);
+            v0 += make_float4(k0.x, k0.y, k1.x, k1.y);
+            v1 += make_float4(k2.x, k2.y, k3.x, k3.y);
+        }
+        m0[i] = v0;
+        m1[i] = v1;
+        s1 += sum(v0) + sum(v1);
+        s2 += dot(v0, v0) + dot(v1, v1);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s1 += __shfl_xor_sync(0xffffffff, s1, off);
+        s2 += __shfl_xor_sync(0xffffffff, s2, off);
+    }
+    const float inv_n = 1.0f / (float)(4 * C4);
+    float mean = s1 * inv_n;
+    float inv = rsqrtf(fmaxf(s2 * inv_n - mean * mean, 0.0f) + eps);
+    F mv = vec(mean);
+    #pragma unroll
+    for (uint c = lane, i = 0; c < C8; c += 32, i++) {
+        uint4 gv = g8[c], tv = bt8[c];
+        float2 g0 = unpack_f16x2(gv.x), g1 = unpack_f16x2(gv.y);
+        float2 g2 = unpack_f16x2(gv.z), g3 = unpack_f16x2(gv.w);
+        float2 t0 = unpack_f16x2(tv.x), t1 = unpack_f16x2(tv.y);
+        float2 t2 = unpack_f16x2(tv.z), t3 = unpack_f16x2(tv.w);
+        F r0 = inv * (m0[i] - mv) * make_float4(g0.x, g0.y, g1.x, g1.y) + make_float4(t0.x, t0.y, t1.x, t1.y);
+        F r1 = inv * (m1[i] - mv) * make_float4(g2.x, g2.y, g3.x, g3.y) + make_float4(t2.x, t2.y, t3.x, t3.y);
+        uint4 out;
+        out.x = pack_f16x2(r0.x, r0.y);
+        out.y = pack_f16x2(r0.z, r0.w);
+        out.z = pack_f16x2(r1.x, r1.y);
+        out.w = pack_f16x2(r1.z, r1.w);
+        o8[c] = out;
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+// Fused FlashAttention using SM80+ Tensor Cores (mma.sync.aligned.m16n8k16).
+// One block of 128 threads (4 warps) computes one head of one board (64 queries x 64 keys x D).
+template <int C4, int HEADS, bool SMOLGEN, bool QKV_BIAS>
+__device__ void attention_mma(float scale, const ushort4* x, const ushort4* smolgen, const ushort4* bias, ushort4* o) {
+    const int D4 = C4 / HEADS;
+    const int D = 4 * D4;
+    const int D_H2 = 2 * D4;
+    const int D_STRIDE = D_H2 + 1;
+    __shared__ union {
+        struct {
+            uint q[64 * D_STRIDE];
+            uint k[64 * D_STRIDE];
+        } qk;
+        uint v[D * 33];
+    } smem;
+
+    uint head = blockIdx.x, board = blockIdx.y;
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    uint gid = lane >> 2, t = lane & 3;
+    const ushort4* x_head = x + (size_t)board * 64 * 3 * C4 + head * D4;
+    const ushort4* b_head = bias + head * D4;
+
+    // Load Q (scaled, + optional bias) and K (+ optional bias) into shared memory.
+    #pragma unroll
+    for (int idx = tid; idx < 64 * D4; idx += 128) {
+        int sq = idx / D4, d4 = idx % D4;
+        const ushort4* rx = x_head + (size_t)sq * 3 * C4;
+        F qv = load(rx[d4]);
+        if (QKV_BIAS) qv += load(b_head[d4]);
+        qv = scale * qv;
+        smem.qk.q[sq * D_STRIDE + 2 * d4] = pack_f16x2(qv.x, qv.y);
+        smem.qk.q[sq * D_STRIDE + 2 * d4 + 1] = pack_f16x2(qv.z, qv.w);
+        if (QKV_BIAS) {
+            F kv = load(rx[C4 + d4]) + load(b_head[C4 + d4]);
+            smem.qk.k[sq * D_STRIDE + 2 * d4] = pack_f16x2(kv.x, kv.y);
+            smem.qk.k[sq * D_STRIDE + 2 * d4 + 1] = pack_f16x2(kv.z, kv.w);
+        } else {
+            uint2 kv = *(const uint2*)(rx + C4 + d4);
+            smem.qk.k[sq * D_STRIDE + 2 * d4] = kv.x;
+            smem.qk.k[sq * D_STRIDE + 2 * d4 + 1] = kv.y;
+        }
+    }
+    __syncthreads();
+
+    // S = Q * K^T: each warp computes 16 query rows x 64 keys (8 tiles of n=8).
+    float s[8][4];
+    #pragma unroll
+    for (int tn = 0; tn < 8; tn++) s[tn][0] = s[tn][1] = s[tn][2] = s[tn][3] = 0.0f;
+    int r0 = warp * 16 + gid;
+    #pragma unroll
+    for (int k16 = 0; k16 < D / 16; k16++) {
+        int col0 = k16 * 8 + t;
+        uint a0 = smem.qk.q[r0 * D_STRIDE + col0];
+        uint a1 = smem.qk.q[(r0 + 8) * D_STRIDE + col0];
+        uint a2 = smem.qk.q[r0 * D_STRIDE + col0 + 4];
+        uint a3 = smem.qk.q[(r0 + 8) * D_STRIDE + col0 + 4];
+        #pragma unroll
+        for (int tn = 0; tn < 8; tn++) {
+            int kr = tn * 8 + gid;
+            uint b0 = smem.qk.k[kr * D_STRIDE + col0];
+            uint b1 = smem.qk.k[kr * D_STRIDE + col0 + 4];
+            mma_m16n8k16(s[tn][0], s[tn][1], s[tn][2], s[tn][3], a0, a1, a2, a3, b0, b1);
+        }
+    }
+
+    if (SMOLGEN) {
+        const uint* sg = (const uint*)smolgen + ((size_t)(board * HEADS + head) * 64) * 32;
+        const uint* sg0 = sg + r0 * 32 + t;
+        const uint* sg1 = sg + (r0 + 8) * 32 + t;
+        #pragma unroll
+        for (int tn = 0; tn < 8; tn++) {
+            float2 g0 = unpack_f16x2(sg0[tn * 4]);
+            float2 g1 = unpack_f16x2(sg1[tn * 4]);
+            s[tn][0] += g0.x;
+            s[tn][1] += g0.y;
+            s[tn][2] += g1.x;
+            s[tn][3] += g1.y;
+        }
+    }
+
+    // Warp-local softmax across the 4 threads that share each query row.
+    float m0 = -1e30f, m1 = -1e30f;
+    #pragma unroll
+    for (int tn = 0; tn < 8; tn++) {
+        m0 = fmaxf(m0, fmaxf(s[tn][0], s[tn][1]));
+        m1 = fmaxf(m1, fmaxf(s[tn][2], s[tn][3]));
+    }
+    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 1));
+    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 1));
+    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 2));
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    #pragma unroll
+    for (int tn = 0; tn < 8; tn++) {
+        s[tn][0] = __expf(s[tn][0] - m0);
+        s[tn][1] = __expf(s[tn][1] - m0);
+        s[tn][2] = __expf(s[tn][2] - m1);
+        s[tn][3] = __expf(s[tn][3] - m1);
+        sum0 += s[tn][0] + s[tn][1];
+        sum1 += s[tn][2] + s[tn][3];
+    }
+    sum0 += __shfl_xor_sync(0xffffffff, sum0, 1);
+    sum0 += __shfl_xor_sync(0xffffffff, sum0, 2);
+    sum1 += __shfl_xor_sync(0xffffffff, sum1, 1);
+    sum1 += __shfl_xor_sync(0xffffffff, sum1, 2);
+    float inv0 = 1.0f / sum0, inv1 = 1.0f / sum1;
+
+    uint p[4][4];
+    #pragma unroll
+    for (int tk = 0; tk < 4; tk++) {
+        int tn0 = 2 * tk, tn1 = 2 * tk + 1;
+        p[tk][0] = pack_f16x2(s[tn0][0] * inv0, s[tn0][1] * inv0);
+        p[tk][1] = pack_f16x2(s[tn0][2] * inv1, s[tn0][3] * inv1);
+        p[tk][2] = pack_f16x2(s[tn1][0] * inv0, s[tn1][1] * inv0);
+        p[tk][3] = pack_f16x2(s[tn1][2] * inv1, s[tn1][3] * inv1);
+    }
+
+    // Reuse shared memory for transposed V: [D][66 halves] (33 uints per row).
+    __syncthreads();
+    ushort* sv = (ushort*)smem.v;
+    #pragma unroll
+    for (int idx = tid; idx < 64 * D4; idx += 128) {
+        int sq = idx / D4, d4 = idx % D4;
+        ushort4 raw = x_head[(size_t)sq * 3 * C4 + 2 * C4 + d4];
+        if (QKV_BIAS) {
+            F vv = load(raw) + load(b_head[2 * C4 + d4]);
+            raw = make_ushort4(narrow(vv.x), narrow(vv.y), narrow(vv.z), narrow(vv.w));
+        }
+        int d0 = d4 * 4;
+        sv[(d0 + 0) * 66 + sq] = raw.x;
+        sv[(d0 + 1) * 66 + sq] = raw.y;
+        sv[(d0 + 2) * 66 + sq] = raw.z;
+        sv[(d0 + 3) * 66 + sq] = raw.w;
+    }
+    __syncthreads();
+
+    // O = P * V: each warp computes 16 rows x D cols.
+    float acc[D / 8][4];
+    #pragma unroll
+    for (int tn = 0; tn < D / 8; tn++) acc[tn][0] = acc[tn][1] = acc[tn][2] = acc[tn][3] = 0.0f;
+    #pragma unroll
+    for (int tk = 0; tk < 4; tk++) {
+        int kcol = tk * 8 + t;
+        #pragma unroll
+        for (int tn = 0; tn < D / 8; tn++) {
+            int dr = tn * 8 + gid;
+            uint b0 = smem.v[dr * 33 + kcol];
+            uint b1 = smem.v[dr * 33 + kcol + 4];
+            mma_m16n8k16(acc[tn][0], acc[tn][1], acc[tn][2], acc[tn][3],
+                         p[tk][0], p[tk][1], p[tk][2], p[tk][3], b0, b1);
+        }
+    }
+
+    uint* out_u = (uint*)o;
+    size_t row0_off = (size_t)(board * 64 + r0) * (2 * C4) + head * D_H2;
+    size_t row1_off = (size_t)(board * 64 + r0 + 8) * (2 * C4) + head * D_H2;
+    #pragma unroll
+    for (int tn = 0; tn < D / 8; tn++) {
+        out_u[row0_off + tn * 4 + t] = pack_f16x2(acc[tn][0], acc[tn][1]);
+        out_u[row1_off + tn * 4 + t] = pack_f16x2(acc[tn][2], acc[tn][3]);
+    }
+}
+#endif
+
+// Rows of `x` hold queries, keys and values. A block handles one head of one position, and each
+// of its 64 threads one query: 64 logits, their softmax, and the weighted values. The keys and
+// then the values are shared, widened once. `smolgen` is `[batch][head][query][key / 4]`. With QKV_BIAS,
+// `x` is a matrix product that still lacks its bias.
+template <class V, int C4, int HEADS, bool SMOLGEN, bool QKV_BIAS>
+__device__ void attention(float scale, const V* x, const V* smolgen, const V* bias, V* o) {
+    const int D4 = C4 / HEADS;
+    // Holds the keys first and the values after, to leave room for more blocks at a time.
+    __shared__ F shared[64 * D4];
+    uint head = gx(), row = gy(), square = threadIdx.y;
+    x += (size_t)row * 3 * C4 + head * D4;
+    bias += head * D4;
+    F q[D4];
+    for (int i = 0; i < D4; i++) {
+        F a = load(x[i]), k = load(x[C4 + i]);
+        if (QKV_BIAS) {
+            a += load(bias[i]);
+            k += load(bias[C4 + i]);
+        }
+        q[i] = scale * a;
+        shared[square * D4 + i] = k;
+    }
+    __syncthreads();
+    F logits[16];
+    float top = -1e30f;
+    for (int j = 0; j < 16; j++) {
+        const F* k = shared + 4 * j * D4;
+        F d = vec(0);
+        for (int i = 0; i < D4; i++) {
+            d += make_float4(dot(q[i], k[i]), dot(q[i], k[D4 + i]), dot(q[i], k[2 * D4 + i]), dot(q[i], k[3 * D4 + i]));
+        }
+        logits[j] = d;
+    }
+    if (SMOLGEN) {
+        smolgen += (size_t)(((row >> 6) * HEADS + head) * 64 + square) * 16;
+        for (int j = 0; j < 16; j++) logits[j] += load(smolgen[j]);
+    }
+    for (int j = 0; j < 16; j++) {
+        F d = logits[j];
+        top = fmaxf(top, fmaxf(fmaxf(d.x, d.y), fmaxf(d.z, d.w)));
+    }
+    float total = 0;
+    for (int j = 0; j < 16; j++) {
+        F l = logits[j] - vec(top);
+        logits[j] = make_float4(expf(l.x), expf(l.y), expf(l.z), expf(l.w));
+        total += sum(logits[j]);
+    }
+    __syncthreads();
+    for (int i = 0; i < D4; i++) {
+        F v = load(x[2 * C4 + i]);
+        if (QKV_BIAS) v += load(bias[2 * C4 + i]);
+        shared[square * D4 + i] = v;
+    }
+    __syncthreads();
+    float inv = 1.0f / total;
+    F acc[D4];
+    for (int i = 0; i < D4; i++) acc[i] = vec(0);
+    for (int j = 0; j < 16; j++) {
+        const F* v = shared + 4 * j * D4;
+        F a = inv * logits[j];
+        for (int i = 0; i < D4; i++) acc[i] += a.x * v[i] + a.y * v[D4 + i] + a.z * v[2 * D4 + i] + a.w * v[3 * D4 + i];
+    }
+    o += (size_t)row * C4 + head * D4;
+    for (int i = 0; i < D4; i++) store(o[i], acc[i]);
+}
+
+// The same for heads too wide to share: every thread reads the keys and values it needs.
 template <class V, int C4, int HEADS>
-__device__ void attention(float scale, const V* x, const V* bias, V* o) {
+__device__ void attention_direct(float scale, const V* x, const V* bias, V* o) {
     const int D4 = C4 / HEADS, ROW = 3 * C4;
     uint head = gx(), row = gy();
     if (head >= HEADS) return;
@@ -320,42 +664,59 @@ __device__ void attention(float scale, const V* x, const V* bias, V* o) {
     for (int i = 0; i < D4; i++) store(o[(size_t)row * C4 + head * D4 + i], acc[i]);
 }
 template <class V, int C4, int HEADS>
-__device__ void attention(float scale, const V* x, V* o) {
-    attention<V, C4, HEADS>(scale, x, (const V*)0, o);
+__device__ void attention_direct(float scale, const V* x, V* o) {
+    attention_direct<V, C4, HEADS>(scale, x, (const V*)0, o);
 }
 
-// Every thread computes four logits: 64x64 from-to pairs, then 8x8x3 promotions.
+// The policy is 1072 4-vectors of logits per position: 64x64 from-to pairs, then 8x8x3 promotions.
+// Every thread computes one vector. This one does the pairs, when cuBLAS does not.
 template <class V, int C4>
-__device__ void policy_attention(float scale, const V* q, const V* k, const V* promo, V* o) {
+__device__ void policy_moves(float scale, const V* q, const V* k, V* o) {
     uint g = gx();
-    uint board = g / 1072 * 64, i = g % 1072;
-    if (i < 1024) {
-        q += (board + (i >> 4)) * C4;
-        k += (board + (i & 15) * 4) * C4;
-        F d = vec(0);
-        for (int c = 0; c < C4; c++) {
-            F a = load(q[c]);
-            d += make_float4(dot(a, load(k[c])), dot(a, load(k[C4 + c])), dot(a, load(k[2 * C4 + c])),
-                             dot(a, load(k[3 * C4 + c])));
-        }
-        store(o[g], scale * d);
-        return;
+    uint board = g / 1024, i = g % 1024;
+    q += (board * 64 + (i >> 4)) * C4;
+    k += (board * 64 + (i & 15) * 4) * C4;
+    F d = vec(0);
+    for (int c = 0; c < C4; c++) {
+        F a = load(q[c]);
+        d += make_float4(dot(a, load(k[c])), dot(a, load(k[C4 + c])), dot(a, load(k[2 * C4 + c])),
+                         dot(a, load(k[3 * C4 + c])));
     }
-    q += (board + 48 + (i - 1024) / 6) * C4;
-    uint first = (i - 1024) % 6 * 4;
-    float d[4];
-    for (int j = 0; j < 4; j++) {
-        const V* to = k + (board + 56 + (first + j) / 3) * C4;
-        const V* piece = promo + (first + j) % 3 * C4;
-        float move = 0, offset = 0;
+    store(o[board * 1072 + i], scale * d);
+}
+
+// Computes the 8x8x3 promotion logits per position: one block of 64 threads per board.
+// Threads 0..23 compute the 8x3 promotion piece offsets into shared memory, then threads 0..47
+// combine them with the already-computed 64x64 move logits in `o`.
+template <class V, int C4>
+__device__ void policy_promotions(float scale, const V* q, const V* k, const V* promo, V* o) {
+    __shared__ float offsets[24];
+    uint board = blockIdx.x, tid = threadIdx.x;
+    if (tid < 24) {
+        uint to_sq = tid / 3, piece = tid % 3;
+        const V* kv = k + (size_t)(board * 64 + 56 + to_sq) * C4;
+        const V* pv = promo + piece * C4;
+        const V* pb = promo + 3 * C4;
+        float off = 0.0f;
         for (int c = 0; c < C4; c++) {
-            F key = load(to[c]);
-            move += dot(load(q[c]), key);
-            offset += dot(key, load(piece[c]) + load(promo[3 * C4 + c]));
+            off += dot(load(kv[c]), load(pv[c]) + load(pb[c]));
         }
-        d[j] = move * scale + offset;
+        offsets[tid] = off;
     }
-    store(o[g], make_float4(d[0], d[1], d[2], d[3]));
+    __syncthreads();
+    if (tid < 48) {
+        uint from_sq = 48 + tid / 6;
+        uint first = (tid % 6) * 4;
+        float d[4];
+        const V* move_row = o + (size_t)board * 1072 + from_sq * 16;
+        for (int j = 0; j < 4; j++) {
+            uint idx = first + j;
+            uint to_sq = 56 + idx / 3;
+            float base = pick(load(move_row[to_sq >> 2]), to_sq & 3);
+            d[j] = base + offsets[idx];
+        }
+        store(o[(size_t)board * 1072 + 1024 + tid], make_float4(d[0], d[1], d[2], d[3]));
+    }
 }
 
 // Collects the heads into STRIDE floats per position: 1858 policy logits, value, moves left.

@@ -106,6 +106,12 @@ pub enum Outcome {
     },
 }
 
+/// A colliding visit path with how many consecutive collisions were coalesced into it.
+pub struct Collision {
+    pub path: Vec<u32>,
+    pub multivisit: u32,
+}
+
 pub struct Tree {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
@@ -115,7 +121,7 @@ pub struct Tree {
     pub root_moves: Vec<Move>,
     /// Visits that ended at a node someone else is evaluating. They stay in flight until the
     /// batch is done, which steers the rest of the batch elsewhere.
-    collisions: Vec<Vec<u32>>,
+    collisions: Vec<Collision>,
     pub depth_sum: u64,
     pub visits: u64,
     pub max_depth: usize,
@@ -163,7 +169,10 @@ impl Tree {
         self.nodes.len().max(self.edges.len()) > u32::MAX as usize - (1 << 20)
     }
 
-    fn select(&self, i: u32, p: &Params, draw: f32) -> Option<usize> {
+    /// Selects the best edge at node `i` and returns `(edge_index, visits_until_runner_up)` where
+    /// the second element is how many consecutive in-flight visits the chosen edge can absorb
+    /// before its PUCT score drops to or below the second-best edge.
+    fn select(&self, i: u32, p: &Params, draw: f32) -> Option<(usize, u32)> {
         let node = self.node(i);
         let is_root = i == self.root;
         let edges = self.edges(i);
@@ -174,10 +183,12 @@ impl Tree {
         // Prefer short wins and long losses, but only in clearly decided positions.
         let m_active = parent_q.abs() > p.moves_left_threshold && p.moves_left_max_effect > 0.0;
 
-        let (mut best, mut best_score) = (None, f32::NEG_INFINITY);
+        let (mut best, mut best_score, mut second_score) = (None, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut best_base, mut best_p, mut best_n_total) = (0.0f32, 0.0f32, 1u32);
         // Unvisited moves share one first-play value that depends on the visited policy mass, so
-        // only the one with the largest exploration term matters.
-        let (mut fresh, mut fresh_u) = (None, f32::NEG_INFINITY);
+        // only the top two exploration terms matter.
+        let (mut fresh, mut fresh_u, mut fresh_second_u) = (None, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let (mut fresh_p, mut fresh_n_total) = (0.0f32, 1u32);
         let mut visited_p = 0.0;
         for (j, e) in edges.iter().enumerate() {
             if is_root && !self.root_moves.is_empty() && !self.root_moves.contains(&e.mv) {
@@ -186,15 +197,26 @@ impl Tree {
             let Some(c) = self.child(e) else {
                 let u = u_scale * e.p;
                 if u > fresh_u {
-                    (fresh, fresh_u) = (Some(j), u);
+                    fresh_second_u = fresh_u;
+                    (fresh, fresh_u, fresh_p, fresh_n_total) = (Some(j), u, e.p, 1);
+                } else if u > fresh_second_u {
+                    fresh_second_u = u;
                 }
-                // Moves are sorted by prior, so later untouched ones cannot do better.
-                if is_root { continue } else { break }
+                // Moves are sorted by prior, so after recording the runner-up untouched move,
+                // later untouched ones cannot do better.
+                if !is_root && fresh_second_u > f32::NEG_INFINITY {
+                    break;
+                }
+                continue;
             };
-            let u = u_scale * e.p / (1 + c.n + c.n_in_flight) as f32;
+            let n_total = 1 + c.n + c.n_in_flight;
+            let u = u_scale * e.p / n_total as f32;
             if c.n == 0 {
                 if u > fresh_u {
-                    (fresh, fresh_u) = (Some(j), u);
+                    fresh_second_u = fresh_u;
+                    (fresh, fresh_u, fresh_p, fresh_n_total) = (Some(j), u, e.p, n_total);
+                } else if u > fresh_second_u {
+                    fresh_second_u = u;
                 }
                 continue;
             }
@@ -207,38 +229,80 @@ impl Tree {
                 continue;
             }
             let q = c.q(draw);
-            let mut score = q + u;
+            let mut base = q;
             if m_active {
                 let m = (p.moves_left_slope * (c.m - node.m)).clamp(-p.moves_left_max_effect, p.moves_left_max_effect);
                 let a = ((q.abs() - p.moves_left_threshold) / (1.0 - p.moves_left_threshold)).max(0.0);
-                score -= m * q.signum() * (p.moves_left_scaled * a + p.moves_left_quadratic * a * a);
+                base -= m * q.signum() * (p.moves_left_scaled * a + p.moves_left_quadratic * a * a);
             }
+            let score = base + u;
             if score > best_score {
-                (best, best_score) = (Some(j), score);
+                second_score = best_score;
+                (best, best_score, best_base, best_p, best_n_total) = (Some(j), score, base, e.p, n_total);
+            } else if score > second_score {
+                second_score = score;
             }
         }
+        let visits_to_beat = |base: f32, prior: f32, n_total: u32, runner_up: f32| -> u32 {
+            if !runner_up.is_finite() {
+                return u32::MAX;
+            }
+            let gap = runner_up - base;
+            if gap <= 0.0 {
+                return u32::MAX;
+            }
+            let need = (u_scale * prior / gap).ceil();
+            if !need.is_finite() || need >= u32::MAX as f32 {
+                return u32::MAX;
+            }
+            (need as u32).saturating_sub(n_total).max(1)
+        };
         if let Some(j) = fresh {
             let fpu = match p.fpu_root {
                 Some(v) if is_root => v,
                 _ => parent_q - p.fpu_reduction * visited_p.sqrt(),
             };
-            if best.is_none() || fpu + fresh_u > best_score {
-                return Some(j);
+            let fresh_score = fpu + fresh_u;
+            if best.is_none() || fresh_score > best_score {
+                let runner_up = best_score.max(fpu + fresh_second_u);
+                return Some((j, visits_to_beat(fpu, fresh_p, fresh_n_total, runner_up)));
             }
+            second_score = second_score.max(fresh_score);
         }
-        best
+        best.map(|j| (j, visits_to_beat(best_base, best_p, best_n_total, second_score)))
     }
 
     /// Starts up to `count` visits that need an evaluation. Visits to already decided nodes are
     /// completed on the spot.
     pub fn gather(&mut self, p: &Params, count: usize, out: &mut Vec<Visit>) {
+        let mut collisions = std::mem::take(&mut self.collisions);
+        let mut pool = Vec::new();
+        self.gather_into(p, count, out, &mut collisions, &mut pool);
+        self.collisions = collisions;
+    }
+
+    /// Like `gather`, but stores colliding visit paths in the caller's `collisions` buffer so
+    /// concurrent workers do not starve each other when one batch hits the collision cap, and
+    /// coalesces repeated collisions along the same path into one multivisit update.
+    pub fn gather_into(
+        &mut self,
+        p: &Params,
+        count: usize,
+        out: &mut Vec<Visit>,
+        collisions: &mut Vec<Collision>,
+        pool: &mut Vec<Visit>,
+    ) {
         let max_collisions = (self.root_node().n as usize / p.collision_divisor + 1).min(2 * count);
         let mut instant = 4 * count;
         let mut started = 0;
-        while started < count && self.collisions.len() < max_collisions && instant > 0 && !self.is_full() {
-            let mut v = Visit::default();
+        let mut local_collisions = 0usize;
+        while started < count && local_collisions < max_collisions && instant > 0 && !self.is_full() {
+            let mut v = pool.pop().unwrap_or_default();
+            v.path.clear();
+            v.moves.clear();
             let mut i = self.root;
             let mut draw = p.draw_score;
+            let mut multivisit = u32::MAX;
             loop {
                 v.path.push(i);
                 let node = &mut self.nodes[i as usize];
@@ -247,23 +311,35 @@ impl Tree {
                 // The root keeps being searched even when its value is proven.
                 if node.is_terminal() && i != self.root {
                     self.backup_decided(&v.path);
+                    pool.push(v);
                     instant -= 1;
                     break;
                 }
                 if node.num_edges == 0 {
                     if busy {
-                        self.collisions.push(v.path);
+                        let rem = (max_collisions - local_collisions) as u32;
+                        let w = multivisit.min(rem).max(1);
+                        if w > 1 {
+                            let extra = w - 1;
+                            for &idx in &v.path {
+                                self.nodes[idx as usize].n_in_flight += extra;
+                            }
+                        }
+                        collisions.push(Collision { path: v.path, multivisit: w });
+                        local_collisions += w as usize;
                     } else {
                         out.push(v);
                         started += 1;
                     }
                     break;
                 }
-                let Some(j) = self.select(i, p, draw) else {
+                let Some((j, until_switch)) = self.select(i, p, draw) else {
                     // All root moves were filtered out; cannot happen with legal filters.
-                    self.cancel(&v.path);
+                    self.cancel(&v.path, 1);
+                    pool.push(v);
                     return;
                 };
+                multivisit = multivisit.min(until_switch);
                 let e = self.nodes[i as usize].edges as usize + j;
                 v.moves.push(self.edges[e].mv);
                 if self.edges[e].child == NONE {
@@ -276,26 +352,32 @@ impl Tree {
         }
     }
 
-    fn cancel(&mut self, path: &[u32]) {
+    fn cancel(&mut self, path: &[u32], weight: u32) {
         for &i in path {
-            self.nodes[i as usize].n_in_flight -= 1;
+            self.nodes[i as usize].n_in_flight -= weight;
         }
     }
 
     /// Releases the colliding visits collected while filling a batch.
     pub fn release_collisions(&mut self) {
-        for path in std::mem::take(&mut self.collisions) {
-            self.cancel(&path);
+        let mut collisions = std::mem::take(&mut self.collisions);
+        self.release_paths(&mut collisions);
+    }
+
+    /// Releases colliding visit paths owned by a worker batch.
+    pub fn release_paths(&mut self, collisions: &mut Vec<Collision>) {
+        for c in collisions.drain(..) {
+            self.cancel(&c.path, c.multivisit);
         }
     }
 
     pub fn collision_count(&self) -> usize {
-        self.collisions.len()
+        self.collisions.iter().map(|c| c.multivisit as usize).sum()
     }
 
     /// Abandons a started visit, e.g. after a backend failure.
     pub fn abort(&mut self, v: &Visit) {
-        self.cancel(&v.path);
+        self.cancel(&v.path, 1);
     }
 
     /// Completes a visit with a network evaluation.
