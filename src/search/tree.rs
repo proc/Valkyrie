@@ -74,6 +74,13 @@ impl Node {
     pub fn q(&self, draw_score: f32) -> f32 {
         self.wl as f32 + draw_score * self.d
     }
+    /// Exact mate distance in plies (`(sign, plies)`), excluding tablebase WDL proofs.
+    pub fn exact_mate(&self) -> Option<(i8, i32)> {
+        match (self.state, self.proven()) {
+            (State::Terminal, Some(wl @ (1 | -1))) => Some((wl, self.m.round() as i32)),
+            _ => None,
+        }
+    }
 }
 
 /// A started visit: the nodes from the root down to the leaf and the moves between them.
@@ -84,6 +91,7 @@ pub struct Visit {
 }
 
 /// What `extend` found out about a leaf.
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     /// Value for the player who moved into the leaf.
     Terminal {
@@ -92,7 +100,7 @@ pub enum Outcome {
     },
     Cached(Arc<Eval>),
     NeedsEval {
-        planes: Box<Planes>,
+        planes: Planes,
         moves: Vec<(Move, u16)>,
         key: u64,
     },
@@ -368,26 +376,44 @@ impl Tree {
             if tighten {
                 // Best guaranteed and best possible result for the side to move here.
                 let (mut lower, mut upper) = (-1, -1);
-                let (mut win_m, mut other_m) = (f32::INFINITY, 0.0f32);
+                let (mut exact_win_m, mut any_win_m, mut other_m) = (f32::INFINITY, f32::INFINITY, 0.0f32);
+                let mut all_losses_exact = true;
+                let mut any_tb = false;
                 for e in self.edges(i) {
                     let Some(c) = self.child(e) else {
                         upper = 1;
+                        all_losses_exact = false;
                         continue;
                     };
                     lower = lower.max(c.lower);
                     upper = upper.max(c.upper);
+                    if c.state == State::Tablebase {
+                        any_tb = true;
+                    }
                     if c.lower == 1 {
-                        win_m = win_m.min(c.m);
+                        any_win_m = any_win_m.min(c.m);
+                        if c.state == State::Terminal {
+                            exact_win_m = exact_win_m.min(c.m);
+                        }
                     } else {
                         other_m = other_m.max(c.m);
+                        if c.upper == -1 && c.state != State::Terminal {
+                            all_losses_exact = false;
+                        }
                     }
                 }
                 tighten = (-upper, -lower) != (node.lower, node.upper);
                 (new.lower, new.upper) = (-upper, -lower);
                 if lower == upper && i != self.root {
-                    new.state = State::Terminal;
+                    let exact = match lower {
+                        1 => exact_win_m.is_finite(),
+                        -1 => all_losses_exact,
+                        _ => !any_tb,
+                    };
+                    new.state = if exact { State::Terminal } else { State::Tablebase };
                     new.wl = -lower as f64;
                     new.d = if lower == 0 { 1.0 } else { 0.0 };
+                    let win_m = if exact_win_m.is_finite() { exact_win_m } else { any_win_m };
                     new.m = if lower == 1 { win_m } else { other_m } + 1.0;
                 }
             }
@@ -458,78 +484,123 @@ impl Tree {
         }
         let mut next = Tree::new(self.history.clone());
         if child != NONE {
-            // Deep lines recurse once per ply, so do not rely on the caller's stack size.
-            let old = &*self;
-            std::thread::scope(|s| {
-                let copy = || {
-                    next.nodes.clear();
-                    next.copy_from(old, child, true);
-                };
-                std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, copy).unwrap();
-            });
+            next.nodes.clear();
+            next.copy_from(self, child);
         }
         *self = next;
     }
 
-    /// Copies a subtree. Two-fold repetitions were draws only relative to the old root, so they
-    /// become fresh leaves and their visits are taken out of every ancestor.
-    fn copy_from(&mut self, old: &Tree, i: u32, is_root: bool) -> u32 {
-        let src = *old.node(i);
-        let at = self.nodes.len() as u32;
-        let mut node = Node { n_in_flight: 0, edges: 0, num_edges: 0, ..src };
-        if src.state == State::TwoFold || (is_root && src.is_terminal() && src.num_edges == 0) {
-            self.nodes.push(Node::NEW);
-            return at;
+    /// Copies a subtree iteratively using a heap DFS stack (avoiding deep recursion or spawning
+    /// large-stack threads). Two-fold repetitions were draws only relative to the old root, so
+    /// they become fresh leaves and their visits are taken out of every ancestor.
+    fn copy_from(&mut self, old: &Tree, root_child: u32) {
+        struct Frame {
+            old_i: u32,
+            at: u32,
+            next_j: usize,
+            wl: f64,
+            d: f64,
+            m: f64,
+            visits: f64,
+            orig_n: f64,
+            src_terminal: bool,
         }
-        if is_root && src.state == State::Terminal {
-            // Proven from its children; the root has to stay searchable.
-            node.state = State::Expanded;
-        }
-        self.nodes.push(node);
-        if src.num_edges == 0 {
-            return at;
-        }
-        node.edges = self.edges.len() as u32;
-        node.num_edges = src.num_edges;
-        self.edges.extend_from_slice(old.edges(i));
-        // Sums over all visits; what children lose, the parent loses as well.
-        let n = src.n as f64;
-        let (mut wl, mut d, mut m, mut visits) = (src.wl * n, src.d as f64 * n, src.m as f64 * n, n);
-        for j in 0..src.num_edges as usize {
-            let e = old.edges(i)[j];
-            if e.child == NONE {
-                continue;
+
+        let enter = |tree: &mut Tree, i: u32, is_root: bool| -> (u32, Option<Frame>) {
+            let src = *old.node(i);
+            let at = tree.nodes.len() as u32;
+            let mut node = Node { n_in_flight: 0, edges: 0, num_edges: 0, ..src };
+            if src.state == State::TwoFold || (is_root && src.is_terminal() && src.num_edges == 0) {
+                tree.nodes.push(Node::NEW);
+                return (at, None);
             }
-            let before = *old.node(e.child);
-            let c = self.copy_from(old, e.child, false);
-            let after = *self.node(c);
-            if after.n == 0 {
-                // Nothing left of it: forget the node to keep the unvisited moves at the back.
-                self.nodes.truncate(c as usize);
-                self.edges[node.edges as usize + j].child = NONE;
-            } else {
-                self.edges[node.edges as usize + j].child = c;
+            if is_root && matches!(src.state, State::Terminal | State::Tablebase) {
+                // Proven from its children; the root has to stay searchable.
+                node.state = State::Expanded;
             }
+            if src.num_edges == 0 {
+                tree.nodes.push(node);
+                return (at, None);
+            }
+            node.edges = tree.edges.len() as u32;
+            node.num_edges = src.num_edges;
+            tree.edges.extend_from_slice(old.edges(i));
+            tree.nodes.push(node);
+            let n = src.n as f64;
+            (
+                at,
+                Some(Frame {
+                    old_i: i,
+                    at,
+                    next_j: 0,
+                    wl: src.wl * n,
+                    d: src.d as f64 * n,
+                    m: src.m as f64 * n,
+                    visits: n,
+                    orig_n: n,
+                    src_terminal: src.is_terminal(),
+                }),
+            )
+        };
+
+        let apply_delta = |parent: &mut Frame, after: &Node, before: &Node| {
             if after.n != before.n {
                 let (a, b) = (after.n as f64, before.n as f64);
-                wl -= after.wl * a - before.wl * b;
-                d += after.d as f64 * a - before.d as f64 * b;
-                m += (after.m as f64 + 1.0) * a - (before.m as f64 + 1.0) * b;
-                visits += a - b;
+                parent.wl -= after.wl * a - before.wl * b;
+                parent.d += after.d as f64 * a - before.d as f64 * b;
+                parent.m += (after.m as f64 + 1.0) * a - (before.m as f64 + 1.0) * b;
+                parent.visits += a - b;
+            }
+        };
+
+        let (_, root_frame) = enter(self, root_child, true);
+        let mut stack: Vec<Frame> = root_frame.into_iter().collect();
+        while let Some(top) = stack.last_mut() {
+            let old_edges = old.edges(top.old_i);
+            let mut pushed = None;
+            while top.next_j < old_edges.len() {
+                let j = top.next_j;
+                top.next_j += 1;
+                let e = old_edges[j];
+                if e.child == NONE {
+                    continue;
+                }
+                let before = *old.node(e.child);
+                let edge_idx = self.node(top.at).edges as usize + j;
+                if before.state == State::TwoFold || before.n == 0 {
+                    // Nothing left of it: forget the node to keep the unvisited moves at the back.
+                    self.edges[edge_idx].child = NONE;
+                    apply_delta(top, &Node::NEW, &before);
+                    continue;
+                }
+                let (c, child_frame) = enter(self, e.child, false);
+                self.edges[edge_idx].child = c;
+                if let Some(cf) = child_frame {
+                    pushed = Some(cf);
+                    break;
+                }
+            }
+            if let Some(cf) = pushed {
+                stack.push(cf);
+                continue;
+            }
+            let frame = stack.pop().unwrap();
+            let mut node = *self.node(frame.at);
+            if frame.visits != frame.orig_n && !frame.src_terminal {
+                let visits = frame.visits.max(1.0);
+                node.n = visits as u32;
+                node.wl = (frame.wl / visits).clamp(-1.0, 1.0);
+                node.d = (frame.d / visits).clamp(0.0, 1.0) as f32;
+                node.m = (frame.m / visits).max(0.0) as f32;
+            }
+            // Children that were removed may leave gaps; selection expects visited moves first.
+            let edges = &mut self.edges[node.edges as usize..][..node.num_edges as usize];
+            edges.sort_by_key(|e| e.child == NONE);
+            self.nodes[frame.at as usize] = node;
+            if let Some(parent) = stack.last_mut() {
+                apply_delta(parent, &node, old.node(frame.old_i));
             }
         }
-        if visits != n && !src.is_terminal() {
-            let visits = visits.max(1.0);
-            node.n = visits as u32;
-            node.wl = (wl / visits).clamp(-1.0, 1.0);
-            node.d = (d / visits).clamp(0.0, 1.0) as f32;
-            node.m = (m / visits).max(0.0) as f32;
-        }
-        // Children that were removed may leave gaps; selection expects visited moves first.
-        let edges = &mut self.edges[node.edges as usize..][..node.num_edges as usize];
-        edges.sort_by_key(|e| e.child == NONE);
-        self.nodes[at as usize] = node;
-        at
     }
 }
 
@@ -581,7 +652,7 @@ impl Context<'_> {
         if legal.is_empty() {
             return Outcome::Terminal { wl: b.in_check() as i8, state: State::Terminal };
         }
-        let planes = Box::new(encode(self.input_format, h.entries(), self.params.fill_history));
+        let planes = encode(self.input_format, h.entries(), self.params.fill_history);
         let moves = legal.iter().map(|&m| (m, policy_index(b, m, planes.transform) as u16)).collect();
         Outcome::NeedsEval { planes, moves, key }
     }

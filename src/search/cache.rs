@@ -1,6 +1,6 @@
 //! Cache of network evaluations, shared between searches.
 use crate::chess::Move;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,7 +16,12 @@ pub struct Eval {
 
 const SHARDS: usize = 64;
 
-type Shard = Mutex<Box<[Option<(u64, Arc<Eval>)>]>>;
+type Entries = Box<[Option<(u64, Arc<Eval>)>]>;
+
+/// Aligned to 128 bytes (Apple Silicon's coherency cache-line size) to prevent false sharing
+/// across concurrent readers and writers.
+#[repr(align(128))]
+struct Shard(RwLock<Entries>);
 
 /// Two-way set associative: each key has two possible slots and evicts the older entry.
 pub struct Cache {
@@ -28,7 +33,7 @@ pub struct Cache {
 impl Cache {
     pub fn new(entries: usize) -> Cache {
         let sets = (entries / SHARDS / 2).max(1);
-        let shard = || Mutex::new((0..sets * 2).map(|_| None).collect());
+        let shard = || Shard(RwLock::new((0..sets * 2).map(|_| None).collect()));
         Cache { shards: (0..SHARDS).map(|_| shard()).collect(), sets, used: AtomicUsize::new(0) }
     }
     fn slot(&self, key: u64) -> (&Shard, usize) {
@@ -37,12 +42,12 @@ impl Cache {
     }
     pub fn get(&self, key: u64) -> Option<Arc<Eval>> {
         let (shard, i) = self.slot(key);
-        let s = shard.lock();
+        let s = shard.0.read();
         s[i..i + 2].iter().flatten().find(|e| e.0 == key).map(|e| e.1.clone())
     }
     pub fn put(&self, key: u64, eval: Arc<Eval>) {
         let (shard, i) = self.slot(key);
-        let mut s = shard.lock();
+        let mut s = shard.0.write();
         if s[i].as_ref().is_some_and(|e| e.0 == key) {
             return;
         }
@@ -58,7 +63,7 @@ impl Cache {
     }
     pub fn clear(&self) {
         for s in &self.shards {
-            s.lock().iter_mut().for_each(|e| *e = None);
+            s.0.write().iter_mut().for_each(|e| *e = None);
         }
         self.used.store(0, Ordering::Relaxed);
     }

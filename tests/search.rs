@@ -111,6 +111,29 @@ fn sees_being_mated() {
 }
 
 #[test]
+fn tablebase_proofs_never_impersonate_mates() {
+    let mut t = Tree::new(valkyrie::chess::History::new(Board::from_fen("4k3/8/4K3/4P3/8/8/8/8 w - - 0 1").unwrap()));
+    let p = Params::default();
+    let mut visits = vec![];
+    t.gather(&p, 1, &mut visits);
+    let moves: Vec<_> = t.history.last().legal_moves().iter().map(|&m| (m, 0u16)).collect();
+    let eval = valkyrie::search::cache::Eval {
+        q: 0.0,
+        d: 0.0,
+        m: 10.0,
+        policy: moves.iter().map(|&(m, _)| (m, 1.0 / moves.len() as f32)).collect(),
+    };
+    t.apply_eval(&visits[0], &eval);
+    visits.clear();
+    t.gather(&p, 1, &mut visits);
+    t.apply_terminal(&visits[0], 1, State::Tablebase);
+    let top = t.ranked(t.root, 0.0)[0];
+    let child = t.child(&top).unwrap();
+    assert_eq!(child.proven(), Some(1));
+    assert_eq!(child.exact_mate(), None);
+}
+
+#[test]
 fn tree_is_consistent_and_reused() {
     let mut e = engine();
     let (best, info) = search(&mut e, START, &[], nodes(5000));

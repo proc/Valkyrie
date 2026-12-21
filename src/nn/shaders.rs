@@ -15,21 +15,46 @@ pub const GEMM_WG: (u32, u32) = (8, 8);
 /// of `8 * COOP_ROWS`.
 pub const COOP_ROWS: usize = 8;
 
-/// Tile height and width in 8x8 matrices for the product of `rows` rows per position, or `None`
-/// if the shape does not fit. Large tiles read the weights less often, until their
-/// accumulators no longer fit in registers.
-pub fn coop_tile(f16: bool, k: usize, n: usize, rows: usize) -> Option<(usize, usize)> {
-    if k % 8 != 0 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoopKind {
+    /// Four SIMD-groups (128 invocations) splitting the K reduction 4-ways for `rows == 1`.
+    SplitK,
+    /// Direct hardware-coalesced `coopLoadT` loop (zero barriers in K) with f32 accumulation
+    /// and a small workgroup-SRAM epilogue for bias, activation and f16 narrowing.
+    Direct,
+}
+
+#[derive(Clone, Copy)]
+pub struct CoopTile {
+    pub tr: usize,
+    pub tc: usize,
+    pub kind: CoopKind,
+}
+
+/// Cooperative matrix tile plan for `rows` rows per position, or `None` if `k`/`n` are not
+/// multiples of 8. Epilogue kernels accumulate in f32 (2 GPRs per 8x8 tile), so they cap tiles at
+/// 32 accumulators (64 GPRs) to stay clear of Apple G13's 128-GPR spill cliff; epilogue-free
+/// Winograd products accumulate in `R` with zero workgroup SRAM.
+pub fn coop_tile(_f16: bool, points: usize, k: usize, n: usize, rows: usize) -> Option<CoopTile> {
+    if k % 8 != 0 || n % 8 != 0 {
         return None;
     }
-    let (height, widths) = match rows {
-        // Few columns or one row per position leave few tiles, so small ones keep more of the
-        // GPU busy.
-        _ if n < 128 || rows == 1 => (4, &[2, 1][..]),
-        64.. if f16 => (8, &[8, 4, 2, 1][..]),
-        _ => (4, &[8, 4, 2, 1][..]),
-    };
-    widths.iter().find(|&c| n % (8 * c) == 0).map(|&c| (height, c))
+    if rows == 1 {
+        if k >= 512 && k % 32 == 0 && n <= 512 {
+            let tc = [4, 2, 1].into_iter().find(|&c| n % (8 * c) == 0).unwrap();
+            return Some(CoopTile { tr: 1, tc, kind: CoopKind::SplitK });
+        }
+        let tc = [4, 2, 1].into_iter().find(|&c| n % (8 * c) == 0).unwrap();
+        let tr = if n >= 512 { 2 } else { 1 };
+        return Some(CoopTile { tr, tc, kind: CoopKind::Direct });
+    }
+    if points > 1 {
+        let widths = if n < 128 { &[2, 1][..] } else { &[8, 4, 2, 1][..] };
+        return widths.iter().find(|&&c| n % (8 * c) == 0).map(|&tc| CoopTile { tr: 4, tc, kind: CoopKind::Direct });
+    }
+    let tr = if rows >= 64 { 8 } else { 4 };
+    let widths = if n < 128 { &[2, 1][..] } else { &[4, 2, 1][..] };
+    widths.iter().find(|&&c| n % (8 * c) == 0).map(|&tc| CoopTile { tr, tc, kind: CoopKind::Direct })
 }
 
 fn header(f16: bool) -> String {
@@ -47,22 +72,26 @@ fn bindings(names: &[(&str, &str)]) -> String {
     s
 }
 
-/// `fn act(x: V) -> V`, evaluated in f32 where f16 could overflow.
+/// `fn act(x: V) -> V` and `fn act_f(f: F) -> F`, evaluated in f32 where f16 could overflow.
 fn act_fn(a: Act) -> String {
-    let body = match a {
+    let f_body = match a {
+        Act::None => "return f;",
+        Act::Relu => "return max(f, F());",
+        Act::Relu2 => "let p = max(f, F()); return p * p;",
+        // x * tanh(softplus(x)) rewritten with e = exp(x) as x * (e^2 + 2e) / (e^2 + 2e + 2).
+        Act::Mish => "let e = exp(min(f, F(20.0))); let t = e * (e + 2.0); return f * (t / (t + 2.0));",
+        Act::Swish => "return f / (1.0 + exp(min(-f, F(80.0))));",
+        Act::Selu => {
+            "return 1.0507009873554805 * select(1.6732632423543772 * (exp(min(f, F(0.0))) - 1.0), f, f > F(0.0));"
+        }
+    };
+    let v_body = match a {
         Act::None => "return x;",
         Act::Relu => "return max(x, V());",
         Act::Relu2 => "let p = max(x, V()); return p * p;",
-        // x * tanh(softplus(x)) rewritten with e = exp(x) as x * (e^2 + 2e) / (e^2 + 2e + 2).
-        Act::Mish => {
-            "let f = F(x); let e = exp(min(f, F(20.0))); let t = e * (e + 2.0); return V(f * (t / (t + 2.0)));"
-        }
-        Act::Swish => "let f = F(x); return V(f / (1.0 + exp(min(-f, F(80.0)))));",
-        Act::Selu => {
-            "let f = F(x); return V(1.0507009873554805 * select(1.6732632423543772 * (exp(min(f, F(0.0))) - 1.0), f, f > F(0.0)));"
-        }
+        _ => "return V(act_f(F(x)));",
     };
-    format!("fn act(x: V) -> V {{ {body} }}\n")
+    format!("fn act_f(f: F) -> F {{ {f_body} }}\nfn act(x: V) -> V {{ {v_body} }}\n")
 }
 
 /// Expands packed input bitboards to `[64][112]`.
@@ -150,11 +179,117 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
     s + "}\n"
 }
 
-/// The same product using 8x8 cooperative (subgroup) matrices, where the hardware has them.
-/// Weights are stored as `[p][column panel][k][column in panel]`, with panels as wide as
-/// a tile. Each 32-invocation workgroup computes one tile.
+/// The same product using 8x8 cooperative (subgroup) matrices with f32 accumulation and
+/// workgroup-memory staging/epilogues so global memory is never read back for bias or activation.
+/// Weights are stored as `[p][column panel][k][column in panel]`, with panels as wide as a tile.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_coop(
+    f16: bool,
+    k: usize,
+    n: usize,
+    rows_cap: usize,
+    tile: CoopTile,
+    block: Option<usize>,
+    bias: Bias,
+    act: Act,
+) -> String {
+    match tile.kind {
+        CoopKind::SplitK => gemm_coop_splitk(f16, k, n, rows_cap, tile.tc, block, bias, act),
+        CoopKind::Direct => gemm_coop_direct(f16, k, n, rows_cap, (tile.tr, tile.tc), block, bias, act),
+    }
+}
+
+fn bias_expr(bias: Bias, n4: usize, gr: &str, gc: &str) -> String {
+    match bias {
+        Bias::None => String::new(),
+        Bias::Channel => format!(" + F(b[{gc}])"),
+        Bias::Square => format!(" + F(b[(({gr}) & 63u) * {n4}u + {gc}])"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_coop_splitk(
+    f16: bool,
+    k: usize,
+    n: usize,
+    rows_cap: usize,
+    tc: usize,
+    block: Option<usize>,
+    bias: Bias,
+    act: Act,
+) -> String {
+    let mut s = String::from("enable wgpu_cooperative_matrix;\n") + &header(f16);
+    s += &match bias {
+        Bias::None => bindings(&[("x", "R"), ("w", "R"), ("o", "V")]),
+        _ => bindings(&[("x", "R"), ("w", "R"), ("b", "V"), ("o", "V")]),
+    };
+    s += &act_fn(act);
+    let (point, skip) = walk(block);
+    let bn = tc * 8;
+    let n4 = n / 4;
+    let tile_len = 8 * bn;
+    write!(
+        s,
+        "
+var<workgroup> part: array<f32, {part_len}>;
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) me: u32) {{
+  let p = {point};
+  let col = g.x * {bn}u + {skip};
+  let row = g.y * 8u;
+  let sg = me >> 5u;
+  let xi = (p * {rows_cap}u + row) * {k}u;
+  let wi = (p * {n}u + col) * {k}u;
+",
+        part_len = 4 * tile_len,
+    )
+    .unwrap();
+    for c in 0..tc {
+        writeln!(s, "  var a{c}: coop_mat8x8<f32, C>;").unwrap();
+    }
+    writeln!(
+        s,
+        "  for (var k0 = 0u; k0 < {k}u; k0 += 32u) {{\n    let kk = k0 + sg * 8u;\n    let x0 = coopLoadT<coop_mat8x8<R, A>>(&x[xi + kk], {k}u);"
+    )
+    .unwrap();
+    for c in 0..tc {
+        writeln!(s, "    let m{c} = coopLoadT<coop_mat8x8<R, B>>(&w[wi + kk * {bn}u + {}u], {bn}u);", c * 8).unwrap();
+        writeln!(s, "    a{c} = coopMultiplyAdd(x0, m{c}, a{c});").unwrap();
+    }
+    s += "  }\n";
+    for c in 0..tc {
+        writeln!(s, "  coopStoreT(a{c}, &part[sg * {tile_len}u + {}u], {bn}u);", c * 8).unwrap();
+    }
+    let b_add = bias_expr(bias, n4, "gr", "gc");
+    write!(
+        s,
+        "  workgroupBarrier();
+  if (me < {vecs}u) {{
+    let rr = me / {bn4}u;
+    let cc = me % {bn4}u;
+    let off = me * 4u;
+    let s0 = F(part[off], part[off + 1u], part[off + 2u], part[off + 3u]);
+    let s1 = F(part[{t1}u + off], part[{t1}u + off + 1u], part[{t1}u + off + 2u], part[{t1}u + off + 3u]);
+    let s2 = F(part[{t2}u + off], part[{t2}u + off + 1u], part[{t2}u + off + 2u], part[{t2}u + off + 3u]);
+    let s3 = F(part[{t3}u + off], part[{t3}u + off + 1u], part[{t3}u + off + 2u], part[{t3}u + off + 3u]);
+    let gr = row + rr;
+    let gc = (col >> 2u) + cc;
+    o[(p * {rows_cap}u + gr) * {n4}u + gc] = V(act_f(s0 + s1 + s2 + s3{b_add}));
+  }}
+}}
+",
+        vecs = tile_len / 4,
+        bn4 = bn / 4,
+        t1 = tile_len,
+        t2 = 2 * tile_len,
+        t3 = 3 * tile_len,
+    )
+    .unwrap();
+    s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_coop_direct(
     f16: bool,
     k: usize,
     n: usize,
@@ -165,71 +300,77 @@ pub fn gemm_coop(
     act: Act,
 ) -> String {
     let mut s = String::from("enable wgpu_cooperative_matrix;\n") + &header(f16);
+    let direct_no_epilogue = bias == Bias::None && act == Act::None;
+    let out_ty = if direct_no_epilogue { "R" } else { "V" };
     s += &match bias {
-        Bias::None => bindings(&[("x", "R"), ("w", "R"), ("o", "R")]),
-        _ => bindings(&[("x", "R"), ("w", "R"), ("b", "V"), ("o", "R")]),
+        Bias::None => bindings(&[("x", "R"), ("w", "R"), ("o", out_ty)]),
+        _ => bindings(&[("x", "R"), ("w", "R"), ("b", "V"), ("o", out_ty)]),
     };
     s += &act_fn(act);
     let (point, skip) = walk(block);
+    let (bm, bn, n4) = (tr * 8, tc * 8, n / 4);
+    let acc_ty = if direct_no_epilogue { "R" } else { "f32" };
+    if !direct_no_epilogue {
+        writeln!(s, "var<workgroup> scratch: array<f32, {}>;", bm * bn).unwrap();
+    }
     write!(
         s,
         "
 @compute @workgroup_size(32)
 fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) me: u32) {{
   let p = {point};
-  let col = g.x * {}u + {skip};
-  let row = g.y * {}u;
+  let col = g.x * {bn}u + {skip};
+  let row = g.y * {bm}u;
   let xi = (p * {rows_cap}u + row) * {k}u;
   let wi = (p * {n}u + col) * {k}u;
-  let out = (p * {rows_cap}u + row) * {n}u + col;
-",
-        tc * 8,
-        tr * 8
+"
     )
     .unwrap();
     let cells = || (0..tr).flat_map(|r| (0..tc).map(move |c| (r, c)));
     for (r, c) in cells() {
-        writeln!(s, "  var a{r}{c}: coop_mat8x8<R, C>;").unwrap();
+        writeln!(s, "  var a{r}{c}: coop_mat8x8<{acc_ty}, C>;").unwrap();
     }
-    writeln!(s, "  for (var k = 0u; k < {k}u; k += 8u) {{").unwrap();
+    writeln!(s, "  for (var kk = 0u; kk < {k}u; kk += 8u) {{").unwrap();
     for c in 0..tc {
-        writeln!(s, "    let m{c} = coopLoadT<coop_mat8x8<R, B>>(&w[wi + k * {0}u + {1}u], {0}u);", tc * 8, c * 8)
-            .unwrap();
+        writeln!(s, "    let m{c} = coopLoadT<coop_mat8x8<R, B>>(&w[wi + kk * {bn}u + {}u], {bn}u);", c * 8).unwrap();
     }
     for r in 0..tr {
-        writeln!(s, "    let x{r} = coopLoadT<coop_mat8x8<R, A>>(&x[xi + k + {}u], {k}u);", r * 8 * k).unwrap();
+        writeln!(s, "    let x{r} = coopLoadT<coop_mat8x8<R, A>>(&x[xi + kk + {}u], {k}u);", r * 8 * k).unwrap();
     }
     for (r, c) in cells() {
         writeln!(s, "    a{r}{c} = coopMultiplyAdd(x{r}, m{c}, a{r}{c});").unwrap();
     }
     s += "  }\n";
+    if direct_no_epilogue {
+        writeln!(s, "  let out = (p * {rows_cap}u + row) * {n}u + col;").unwrap();
+        for (r, c) in cells() {
+            writeln!(s, "  coopStoreT(a{r}{c}, &o[out + {}u], {n}u);", r * 8 * n + c * 8).unwrap();
+        }
+        return s + "}\n";
+    }
     for (r, c) in cells() {
-        writeln!(s, "  coopStoreT(a{r}{c}, &o[out + {}u], {n}u);", r * 8 * n + c * 8).unwrap();
+        writeln!(s, "  coopStoreT(a{r}{c}, &scratch[{}u], {bn}u);", r * 8 * bn + c * 8).unwrap();
     }
-    if bias != Bias::None || act != Act::None {
-        // The tile is in storage now; its invocations share the elementwise work.
-        let b = match bias {
-            Bias::None => String::new(),
-            Bias::Channel => format!(" + b[(col >> 2u) + i % {}u]", tc * 2),
-            Bias::Square => format!(" + b[((row + r) & 63u) * {}u + (col >> 2u) + i % {}u]", n / 4, tc * 2),
-        };
-        write!(
-            s,
-            "  storageBarrier();
-  for (var i = me; i < {}u; i += 32u) {{
-    let r = i / {}u;
-    let e = out + r * {n}u + (i % {}u) * 4u;
-    let v = act(V(o[e], o[e + 1u], o[e + 2u], o[e + 3u]){b});
-    o[e] = v.x; o[e + 1u] = v.y; o[e + 2u] = v.z; o[e + 3u] = v.w;
+    let b_add = bias_expr(bias, n4, "gr", "gc");
+    write!(
+        s,
+        "  workgroupBarrier();
+  for (var i = me; i < {vecs}u; i += 32u) {{
+    let rr = i / {bn4}u;
+    let cc = i % {bn4}u;
+    let sp = rr * {bn}u + cc * 4u;
+    let gr = row + rr;
+    let gc = (col >> 2u) + cc;
+    let raw = F(scratch[sp], scratch[sp + 1u], scratch[sp + 2u], scratch[sp + 3u]);
+    o[(p * {rows_cap}u + gr) * {n4}u + gc] = V(act_f(raw{b_add}));
   }}
+}}
 ",
-            tr * 8 * tc * 2,
-            tc * 2,
-            tc * 2
-        )
-        .unwrap();
-    }
-    s + "}\n"
+        vecs = bm * (bn / 4),
+        bn4 = bn / 4,
+    )
+    .unwrap();
+    s
 }
 
 /// Gathers 3x3 neighbourhoods: `[64][c]` to `[64][9 * c]`, so a convolution becomes a matmul.
@@ -263,11 +404,13 @@ pub fn winograd_in(f16: bool, c4: usize, tiles_cap: usize) -> String {
     let mut s = header(f16) + &bindings(&[("x", "V"), ("o", "V")]);
     s += "
 fn bt(d: array<V, 6>) -> array<V, 6> {
-  let a = d[4] - 2.0 * d[2];
-  let b = 0.70710678 * d[3] - 1.41421356 * d[1];
-  let c = d[4] - 0.5 * d[2];
-  let e = 1.41421356 * d[3] - 0.70710678 * d[1];
-  return array<V, 6>(d[0] - 2.5 * d[2] + d[4], a + b, a - b, c + e, c - e, d[1] - 2.5 * d[3] + d[5]);
+  let d0 = F(d[0]); let d1 = F(d[1]); let d2 = F(d[2]);
+  let d3 = F(d[3]); let d4 = F(d[4]); let d5 = F(d[5]);
+  let a = d4 - 2.0 * d2;
+  let b = 0.70710678 * d3 - 1.41421356 * d1;
+  let c = d4 - 0.5 * d2;
+  let e = 1.41421356 * d3 - 0.70710678 * d1;
+  return array<V, 6>(V(d0 - 2.5 * d2 + d4), V(a + b), V(a - b), V(c + e), V(c - e), V(d1 - 2.5 * d3 + d5));
 }
 ";
     write!(
@@ -316,16 +459,28 @@ pub fn winograd_out(f16: bool, c4: usize, tiles_cap: usize, skip: bool, act: Act
     };
     s += &act_fn(act);
     s += "
-fn at(d: array<V, 6>) -> array<V, 4> {
-  let a = d[1] + d[2];
-  let b = d[1] - d[2];
-  let c = d[3] + d[4];
-  let e = d[3] - d[4];
-  return array<V, 4>(d[0] + a + c, 0.70710678 * b + 1.41421356 * e, 0.5 * a + 2.0 * c,
-                     0.35355339 * b + 2.82842712 * e + d[5]);
+fn at_row(d: array<V, 6>) -> array<V, 4> {
+  let d0 = F(d[0]); let d1 = F(d[1]); let d2 = F(d[2]);
+  let d3 = F(d[3]); let d4 = F(d[4]); let d5 = F(d[5]);
+  let a = d1 + d2;
+  let b = d1 - d2;
+  let c = d3 + d4;
+  let e = d3 - d4;
+  return array<V, 4>(V(d0 + a + c), V(0.70710678 * b + 1.41421356 * e), V(0.5 * a + 2.0 * c),
+                     V(0.35355339 * b + 2.82842712 * e + d5));
+}
+fn at_col(d: array<V, 6>) -> array<F, 4> {
+  let d0 = F(d[0]); let d1 = F(d[1]); let d2 = F(d[2]);
+  let d3 = F(d[3]); let d4 = F(d[4]); let d5 = F(d[5]);
+  let a = d1 + d2;
+  let b = d1 - d2;
+  let c = d3 + d4;
+  let e = d3 - d4;
+  return array<F, 4>(d0 + a + c, 0.70710678 * b + 1.41421356 * e, 0.5 * a + 2.0 * c,
+                     0.35355339 * b + 2.82842712 * e + d5);
 }
 ";
-    let add = if skip { " + skip[i]" } else { "" };
+    let add = if skip { " + F(skip[i])" } else { "" };
     write!(
         s,
         "
@@ -339,15 +494,15 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
   for (var i = 0u; i < 6u; i++) {{
     var row: array<V, 6>;
     for (var j = 0u; j < 6u; j++) {{ row[j] = x[(i * 6u + j) * {stride}u + base]; }}
-    t[i] = at(row);
+    t[i] = at_row(row);
   }}
   let corner = (tile >> 2u) * 64u + ((tile >> 1u) & 1u) * 32u + (tile & 1u) * 4u;
-  let bias = b[c];
+  let bias = F(b[c]);
   for (var f = 0u; f < 4u; f++) {{
-    let col = at(array<V, 6>(t[0][f], t[1][f], t[2][f], t[3][f], t[4][f], t[5][f]));
+    let col = at_col(array<V, 6>(t[0][f], t[1][f], t[2][f], t[3][f], t[4][f], t[5][f]));
     for (var r = 0u; r < 4u; r++) {{
       let i = (corner + r * 8u + f) * {c4}u + c;
-      o[i] = act(col[r] + bias{add});
+      o[i] = V(act_f(col[r] + bias{add}));
     }}
   }}
 }}",
@@ -419,12 +574,10 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
         )
 }
 
-/// Invocations that share the work of normalizing one row.
-const NORM_WG: usize = 32;
-
 /// Layer normalization over a row of `alpha * x + skip`; statistics are accumulated in f32.
-/// Each workgroup handles one row.
-pub fn norm(f16: bool, c4: usize, skip: bool, alpha: f32, eps: f32) -> String {
+/// Each workgroup handles one row, caching values in registers so global memory is read once,
+/// and uses hardware subgroup reductions (`simd_sum` on Metal) when available.
+pub fn norm(f16: bool, c4: usize, skip: bool, alpha: f32, eps: f32, subgroup: bool) -> String {
     let mut s = header(f16);
     s += &if skip {
         bindings(&[("x", "V"), ("p", "V"), ("skip", "V"), ("o", "V")])
@@ -432,34 +585,229 @@ pub fn norm(f16: bool, c4: usize, skip: bool, alpha: f32, eps: f32) -> String {
         bindings(&[("x", "V"), ("p", "V"), ("o", "V")])
     };
     let add = if skip { " + F(skip[i])" } else { "" };
+    let wg = if c4 > 512 { 256 } else if c4 > 128 { 64 } else { 32 };
+    let iters = c4.div_ceil(wg);
+    let n = (c4 * 4) as f32;
+    let sgs = wg / 32;
+    let reduce = if subgroup && sgs == 1 {
+        "  let total = subgroupAdd(mine);".to_string()
+    } else if subgroup {
+        format!(
+            "  let sg_sum = subgroupAdd(mine);
+  if ((me & 31u) == 0u) {{ parts[me >> 5u] = sg_sum; }}
+  workgroupBarrier();
+  var total = vec2<f32>();
+  for (var i = 0u; i < {sgs}u; i++) {{ total += parts[i]; }}"
+        )
+    } else {
+        format!(
+            "  parts[me] = mine;
+  workgroupBarrier();
+  var total = vec2<f32>();
+  for (var i = 0u; i < {wg}u; i++) {{ total += parts[i]; }}"
+        )
+    };
+    let parts_decl = if subgroup && sgs == 1 {
+        String::new()
+    } else if subgroup {
+        format!("var<workgroup> parts: array<vec2<f32>, {sgs}>;\n")
+    } else {
+        format!("var<workgroup> parts: array<vec2<f32>, {wg}>;\n")
+    };
     s + &format!(
         "
 fn value(i: u32) -> F {{ return {alpha:?} * F(x[i]){add}; }}
-var<workgroup> parts: array<vec2<f32>, {NORM_WG}>;
-@compute @workgroup_size({NORM_WG})
+{parts_decl}@compute @workgroup_size({wg})
 fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) me: u32) {{
   let base = g.x * {c4}u;
+  var vals: array<F, {iters}>;
   var sum = F();
   var sq = F();
-  for (var c = me; c < {c4}u; c += {NORM_WG}u) {{
-    let v = value(base + c);
-    sum += v;
-    sq += v * v;
+  for (var k = 0u; k < {iters}u; k++) {{
+    let c = me + k * {wg}u;
+    if (c < {c4}u) {{
+      let v = value(base + c);
+      vals[k] = v;
+      sum += v;
+      sq += v * v;
+    }}
   }}
-  parts[me] = vec2<f32>(dot(sum, F(1.0)), dot(sq, F(1.0)));
-  workgroupBarrier();
-  var total = vec2<f32>();
-  for (var i = 0u; i < {NORM_WG}u; i++) {{ total += parts[i]; }}
-  let n = {n:?};
-  let mean = total.x / n;
-  let variance = max(total.y / n - mean * mean, 0.0);
+  let mine = vec2<f32>(dot(sum, F(1.0)), dot(sq, F(1.0)));
+{reduce}
+  let mean = total.x / {n:?};
+  let variance = max(total.y / {n:?} - mean * mean, 0.0);
   let inv = 1.0 / sqrt(variance + {eps:?});
-  for (var c = me; c < {c4}u; c += {NORM_WG}u) {{
-    o[base + c] = V((value(base + c) - mean) * inv * F(p[c]) + F(p[{c4}u + c]));
+  for (var k = 0u; k < {iters}u; k++) {{
+    let c = me + k * {wg}u;
+    if (c < {c4}u) {{
+      o[base + c] = V((vals[k] - mean) * inv * F(p[c]) + F(p[{c4}u + c]));
+    }}
   }}
-}}",
-        n = (c4 * 4) as f32
+}}"
     )
+}
+
+/// Multi-head attention accelerated with 8x8 cooperative matrices in workgroup SRAM (`d <= 32` and
+/// `d % 8 == 0`). One 128-invocation (4-SIMD-group) workgroup handles all 64 squares of one
+/// `(head, board)` pair, loading K and V from global memory only once.
+pub fn attention_coop(f16: bool, c4: usize, heads: usize, bias: bool) -> String {
+    let mut s = String::from("enable wgpu_cooperative_matrix;\n") + &header(f16);
+    s += &if bias { bindings(&[("x", "V"), ("bias", "V"), ("o", "V")]) } else { bindings(&[("x", "V"), ("o", "V")]) };
+    let d4 = c4 / heads;
+    let d = d4 * 4;
+    let d8 = d / 8;
+    let scale = 1.0 / (d as f32).sqrt();
+    let row_v = 3 * c4;
+    let v_stride = d + 8;
+    let kv_len = (d * 72).max(64 * v_stride);
+    let p_decl = if f16 { "var<workgroup> p_mat: array<R, 4096>;\n" } else { "" };
+    let q_buf = if f16 { "p_mat" } else { "s_mat" };
+    let p_buf = if f16 { "p_mat" } else { "s_mat" };
+    let pre_store_barrier = if f16 { "" } else { "  workgroupBarrier();\n" };
+    let add_bias = if bias {
+        format!(" + F(bias[(((g.y * {heads}u + g.x) * 64u + qr) * 16u) + half_r * 8u + j])")
+    } else {
+        String::new()
+    };
+    write!(
+        s,
+        "
+var<workgroup> kv: array<R, {kv_len}>;
+var<workgroup> s_mat: array<f32, 4096>;
+{p_decl}var<workgroup> row_stat: array<f32, 128>;
+@compute @workgroup_size(128)
+fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) me: u32) {{
+  let sg = me >> 5u;
+  let board_qkv = (g.y * 64u) * {row_v}u + g.x * {d4}u;
+  for (var idx = me; idx < {qd_vecs}u; idx += 128u) {{
+    let sq = idx / {d4}u;
+    let c = idx % {d4}u;
+    let qv = x[board_qkv + sq * {row_v}u + c];
+    let qdst = sq * {d}u + c * 4u;
+    {q_buf}[qdst] = qv.x; {q_buf}[qdst + 1u] = qv.y; {q_buf}[qdst + 2u] = qv.z; {q_buf}[qdst + 3u] = qv.w;
+    let kv_in = x[board_qkv + {c4}u + sq * {row_v}u + c];
+    let dc = c * 4u;
+    kv[(dc + 0u) * 72u + sq] = kv_in.x;
+    kv[(dc + 1u) * 72u + sq] = kv_in.y;
+    kv[(dc + 2u) * 72u + sq] = kv_in.z;
+    kv[(dc + 3u) * 72u + sq] = kv_in.w;
+  }}
+  workgroupBarrier();
+",
+        qd_vecs = 64 * d4,
+    )
+    .unwrap();
+    for r in 0..2 {
+        for c in 0..8 {
+            writeln!(s, "  var s{r}{c}: coop_mat8x8<f32, C>;").unwrap();
+        }
+    }
+    writeln!(s, "  for (var kk = 0u; kk < {d}u; kk += 8u) {{").unwrap();
+    for r in 0..2 {
+        writeln!(s, "    let q{r} = coopLoadT<coop_mat8x8<R, A>>(&{q_buf}[(sg * 16u + {}u) * {d}u + kk], {d}u);", r * 8)
+            .unwrap();
+    }
+    for c in 0..8 {
+        writeln!(s, "    let k{c} = coopLoadT<coop_mat8x8<R, B>>(&kv[kk * 72u + {}u], 72u);", c * 8).unwrap();
+    }
+    for r in 0..2 {
+        for c in 0..8 {
+            writeln!(s, "    s{r}{c} = coopMultiplyAdd(q{r}, k{c}, s{r}{c});").unwrap();
+        }
+    }
+    s += "  }\n";
+    s += pre_store_barrier;
+    for r in 0..2 {
+        for c in 0..8 {
+            writeln!(s, "  coopStoreT(s{r}{c}, &s_mat[(sg * 16u + {}u) * 64u + {}u], 64u);", r * 8, c * 8).unwrap();
+        }
+    }
+    write!(
+        s,
+        "  workgroupBarrier();
+  let qr = me >> 1u;
+  let half_r = me & 1u;
+  var att: array<F, 8>;
+  var my_max = -1e30;
+  for (var j = 0u; j < 8u; j++) {{
+    let off = qr * 64u + half_r * 32u + j * 4u;
+    let l = F(s_mat[off], s_mat[off + 1u], s_mat[off + 2u], s_mat[off + 3u]) * {scale:?}{add_bias};
+    att[j] = l;
+    my_max = max(my_max, max(max(l.x, l.y), max(l.z, l.w)));
+  }}
+  row_stat[me] = my_max;
+  workgroupBarrier();
+  let top = max(row_stat[qr * 2u], row_stat[qr * 2u + 1u]);
+  var my_sum = 0.0;
+  for (var j = 0u; j < 8u; j++) {{
+    let e = exp(att[j] - top);
+    att[j] = e;
+    my_sum += dot(e, F(1.0));
+  }}
+  workgroupBarrier();
+  row_stat[me] = my_sum;
+  workgroupBarrier();
+  let inv = 1.0 / (row_stat[qr * 2u] + row_stat[qr * 2u + 1u]);
+  for (var j = 0u; j < 8u; j++) {{
+    let p = att[j] * inv;
+    let off = qr * 64u + half_r * 32u + j * 4u;
+    {p_buf}[off] = R(p.x); {p_buf}[off + 1u] = R(p.y); {p_buf}[off + 2u] = R(p.z); {p_buf}[off + 3u] = R(p.w);
+  }}
+  for (var idx = me; idx < {qd_vecs}u; idx += 128u) {{
+    let sq = idx / {d4}u;
+    let c = idx % {d4}u;
+    let vv = x[board_qkv + {val_off}u + sq * {row_v}u + c];
+    let vdst = sq * {v_stride}u + c * 4u;
+    kv[vdst] = vv.x; kv[vdst + 1u] = vv.y; kv[vdst + 2u] = vv.z; kv[vdst + 3u] = vv.w;
+  }}
+  workgroupBarrier();
+",
+        qd_vecs = 64 * d4,
+        val_off = 2 * c4,
+    )
+    .unwrap();
+    for r in 0..2 {
+        for c in 0..d8 {
+            writeln!(s, "  var o{r}{c}: coop_mat8x8<f32, C>;").unwrap();
+        }
+    }
+    writeln!(s, "  for (var kk = 0u; kk < 64u; kk += 8u) {{").unwrap();
+    for r in 0..2 {
+        writeln!(s, "    let p{r} = coopLoadT<coop_mat8x8<R, A>>(&{p_buf}[(sg * 16u + {}u) * 64u + kk], 64u);", r * 8)
+            .unwrap();
+    }
+    for c in 0..d8 {
+        writeln!(s, "    let v{c} = coopLoadT<coop_mat8x8<R, B>>(&kv[kk * {v_stride}u + {}u], {v_stride}u);", c * 8)
+            .unwrap();
+    }
+    for r in 0..2 {
+        for c in 0..d8 {
+            writeln!(s, "    o{r}{c} = coopMultiplyAdd(p{r}, v{c}, o{r}{c});").unwrap();
+        }
+    }
+    s += "  }\n";
+    s += pre_store_barrier;
+    for r in 0..2 {
+        for c in 0..d8 {
+            writeln!(s, "  coopStoreT(o{r}{c}, &s_mat[(sg * 16u + {}u) * {d}u + {}u], {d}u);", r * 8, c * 8).unwrap();
+        }
+    }
+    write!(
+        s,
+        "  workgroupBarrier();
+  let out_base = (g.y * 64u) * {c4}u + g.x * {d4}u;
+  for (var idx = me; idx < {qd_vecs}u; idx += 128u) {{
+    let sq = idx / {d4}u;
+    let c = idx % {d4}u;
+    let sp = sq * {d}u + c * 4u;
+    o[out_base + sq * {c4}u + c] = V(F(s_mat[sp], s_mat[sp + 1u], s_mat[sp + 2u], s_mat[sp + 3u]));
+  }}
+}}
+",
+        qd_vecs = 64 * d4,
+    )
+    .unwrap();
+    s
 }
 
 /// Rows of `x` hold queries, keys and values. One invocation computes one query: 64 logits, their softmax, and the weighted values.

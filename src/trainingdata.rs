@@ -86,6 +86,16 @@ impl Record {
             *m = p.reverse_bits().swap_bytes();
         }
         let fill = |on: bool| if on { !0 } else { 0 };
+        // Canonical records omit history before a pawn push and keep the en passant file in
+        // `side_to_move_or_enpassant`; reconstruct the previous ply so classical nets see it.
+        if self.input_format >= 3
+            && self.side_to_move_or_enpassant.count_ones() == 1
+            && masks[13..26].iter().all(|&m| m == 0)
+        {
+            let file = self.side_to_move_or_enpassant.trailing_zeros();
+            masks.copy_within(0..12, 13);
+            masks[13 + 6] ^= (1u64 << (32 + file)) | (1u64 << (48 + file));
+        }
         masks[104] = fill(self.castling_us_ooo != 0);
         masks[105] = fill(self.castling_us_oo != 0);
         masks[106] = fill(self.castling_them_ooo != 0);
@@ -263,5 +273,15 @@ mod tests {
             assert_eq!(p.masks[104..109], [full(castling != 0), 0, 0, 0, full(black)]);
             assert_eq!(p.rule50, h.last().rule50 as f32);
         }
+        // En passant in a canonical record reconstructs the double pawn push in history slot 1.
+        let ep_fen = "rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 3";
+        let h = History::new(Board::from_fen(ep_fen).unwrap());
+        let stored = encode(3, h.entries(), FillHistory::No);
+        let mut r = Record::new(&stored, h.last());
+        r.input_format = 3;
+        r.side_to_move_or_enpassant = (stored.masks[108] >> 56) as u8;
+        r.invariance_info = 1 << 7 | stored.transform;
+        let p = r.to_planes();
+        assert_eq!(p.masks[6] ^ p.masks[13 + 6], 1 << 36 | 1 << 52);
     }
 }

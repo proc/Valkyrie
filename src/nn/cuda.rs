@@ -208,6 +208,51 @@ impl Compiler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn norm(
+        &mut self,
+        x: &Buffer,
+        params: &Buffer,
+        skip: Option<&Buffer>,
+        o: &Buffer,
+        rows: usize,
+        c4: usize,
+        alpha: f32,
+        eps: f32,
+    ) {
+        let s = kernels::norm(self.f16, c4, skip.is_some(), alpha, eps);
+        match skip {
+            Some(k) => self.line(s, &[x, params, k, o], rows, 1),
+            None => self.line(s, &[x, params, o], rows, 1),
+        }
+    }
+
+    pub(super) fn attention(&mut self, qkv: &Buffer, bias: Option<&Buffer>, o: &Buffer, c4: usize, heads: usize) {
+        let s = kernels::attention(self.f16, c4, heads, bias.is_some());
+        match bias {
+            Some(b) => self.grid(s, &[qkv, b, o], heads, (4, 16), 64, 1),
+            None => self.grid(s, &[qkv, o], heads, (4, 16), 64, 1),
+        }
+    }
+
+    pub(super) fn output(
+        &mut self,
+        policy: &Buffer,
+        value: &Buffer,
+        mlh: Option<&Buffer>,
+        map: &Buffer,
+        out: &Buffer,
+        policy4: usize,
+    ) {
+        let src = kernels::output(self.f16, policy4, OUT_STRIDE, mlh.is_some());
+        let mut list = vec![policy, value, map];
+        if let Some(m) = mlh {
+            list.push(m);
+        }
+        list.push(out);
+        self.grid(src, &list, OUT_STRIDE, (8, 8), 1, 1);
+    }
+
     /// CUDA C for all kernels, named `k0`, `k1` and so on.
     fn source(&self) -> String {
         let mut s = String::from(kernels::SOURCE);

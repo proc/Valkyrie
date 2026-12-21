@@ -113,20 +113,11 @@ pub fn lower(c: &mut Compiler, g: &Graph) -> (Vec<Buffer>, Buffer) {
             }
             Op::Norm { x, skip, alpha, gamma, beta, eps } => {
                 let params = c.padded(&[&gamma[..], &beta[..]].concat(), ch);
-                let s = shaders::norm(f16, c4, skip.is_some(), *alpha, *eps);
-                match skip {
-                    Some(k) => c.line(s, &[&bufs[*x].1, &params, &bufs[*k].1, o], rows, 1),
-                    None => c.line(s, &[&bufs[*x].1, &params, o], rows, 1),
-                }
+                c.norm(&bufs[*x].1, &params, skip.map(|k| &bufs[k].1), o, rows, c4, *alpha, *eps);
             }
             Op::Attention { qkv, bias, heads } => {
-                let s = shaders::attention(f16, c4, *heads, bias.is_some());
-                let qkv = &bufs[*qkv].1;
                 c.macs += (2 * 64 * 64 * ch) as f64;
-                match bias {
-                    Some(b) => c.grid(s, &[qkv, &bufs[*b].1, o], *heads, (4, 16), 64, 1),
-                    None => c.grid(s, &[qkv, o], *heads, (4, 16), 64, 1),
-                }
+                c.attention(&bufs[*qkv].1, bias.map(|b| &bufs[b].1), o, c4, *heads);
             }
             Op::PolicyAttention { q, k, promo } => {
                 let p = c.padded(promo, src_ch(*k));
@@ -148,13 +139,14 @@ pub fn lower(c: &mut Compiler, g: &Graph) -> (Vec<Buffer>, Buffer) {
     let map = c.storage(bytemuck::cast_slice(&g.policy_map));
     let out = c.buffer((cap * OUT_STRIDE * 4) as u64);
     let p = &g.nodes[g.policy].shape;
-    let src = shaders::output(f16, p.rows * p.ch.div_ceil(4), OUT_STRIDE, g.moves_left.is_some());
-    let mut list = vec![&bufs[g.policy].1, &bufs[g.value].1, &map];
-    if let Some(m) = g.moves_left {
-        list.push(&bufs[m].1);
-    }
-    list.push(&out);
-    c.grid(src, &list, OUT_STRIDE, (8, 8), 1, 1);
+    c.output(
+        &bufs[g.policy].1,
+        &bufs[g.value].1,
+        g.moves_left.map(|m| &bufs[m].1),
+        &map,
+        &out,
+        p.rows * p.ch.div_ceil(4),
+    );
     (bufs.into_iter().map(|b| b.1).collect(), out)
 }
 

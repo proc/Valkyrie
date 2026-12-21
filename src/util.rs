@@ -1,4 +1,69 @@
 //! Small shared helpers.
+use std::sync::LazyLock;
+
+/// Promotes the calling thread to interactive scheduling priority and queries the Performance-core
+/// count on Apple Silicon so synchronous MCTS batch work does not straggle on Efficiency cores.
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::c_int;
+
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
+        fn sysctlbyname(
+            name: *const u8,
+            oldp: *mut u32,
+            oldlenp: *mut usize,
+            newp: *const u8,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    pub fn promote_current_thread() {
+        // SAFETY: valid macOS QoS class constant for the calling pthread.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+
+    pub fn fast_cores() -> Option<usize> {
+        let mut count: u32 = 0;
+        let mut size = size_of::<u32>();
+        // SAFETY: null-terminated sysctl key and valid u32 output buffer.
+        let rc = unsafe {
+            sysctlbyname(c"hw.perflevel0.logicalcpu".as_ptr().cast(), &mut count, &mut size, std::ptr::null(), 0)
+        };
+        (rc == 0 && count > 0).then_some(count as usize)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    pub fn promote_current_thread() {}
+    pub fn fast_cores() -> Option<usize> {
+        None
+    }
+}
+
+pub use platform::promote_current_thread;
+
+/// Dedicated worker pool sized to the machine's Performance cores so synchronous leaf preparation
+/// and policy post-processing never stall waiting on slower Efficiency cores.
+pub fn fast_pool() -> &'static rayon::ThreadPool {
+    static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+        let threads = platform::fast_cores()
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("valkyrie-p{i}"))
+            .start_handler(|_| promote_current_thread())
+            .build()
+            .expect("building worker pool")
+    });
+    &POOL
+}
 
 /// xoshiro256++ generator, enough for self-play randomness without an extra dependency.
 #[derive(Clone)]

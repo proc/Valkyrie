@@ -8,7 +8,7 @@ use crate::search::engine::{Pending, pick_with_temperature};
 use crate::search::tree::{Context, Outcome, Tree};
 use crate::syzygy::Tablebases;
 use crate::trainingdata::{Record, write_game};
-use crate::util::Rng;
+use crate::util::{Rng, fast_pool};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -202,7 +202,8 @@ pub fn run(
             };
             let mut games: Vec<Game> = (0..opts.parallel.div_ceil(2)).map_while(|_| new_game()).collect();
             while !games.is_empty() {
-                let results: Vec<Option<i8>> = games.par_iter_mut().map(|g| g.step(&ctx, tb, opts, per_game)).collect();
+                let results: Vec<Option<i8>> =
+                    fast_pool().install(|| games.par_iter_mut().map(|g| g.step(&ctx, tb, opts, per_game)).collect());
                 let mut next = Vec::with_capacity(games.len());
                 for (mut g, result) in std::mem::take(&mut games).into_iter().zip(results) {
                     let Some(result) = result else {
@@ -225,7 +226,7 @@ pub fn run(
                     next.extend(new_game());
                 }
                 games = next;
-                let planes: Vec<Planes> = games.iter().flat_map(|g| g.pending.iter().map(|p| *p.planes)).collect();
+                let planes: Vec<Planes> = games.iter().flat_map(|g| g.pending.iter().map(|p| p.planes)).collect();
                 let mut evals = Vec::new();
                 for chunk in planes.chunks(backend.max_batch()) {
                     evals.push(backend.evaluate(chunk)?);
@@ -239,14 +240,17 @@ pub fn run(
                         first - g.pending.len()
                     })
                     .collect();
-                games.par_iter_mut().zip(offsets).for_each(|(g, offset)| {
-                    for (j, Pending { visit, moves, key, .. }) in std::mem::take(&mut g.pending).into_iter().enumerate()
-                    {
-                        let i = offset + j;
-                        let e = ctx.finish(&evals[i / backend.max_batch()], i % backend.max_batch(), &moves, key);
-                        g.tree.apply_eval(&visit, &e);
-                    }
-                    g.tree.release_collisions();
+                fast_pool().install(|| {
+                    games.par_iter_mut().zip(offsets).for_each(|(g, offset)| {
+                        for (j, Pending { visit, moves, key, .. }) in
+                            std::mem::take(&mut g.pending).into_iter().enumerate()
+                        {
+                            let i = offset + j;
+                            let e = ctx.finish(&evals[i / backend.max_batch()], i % backend.max_batch(), &moves, key);
+                            g.tree.apply_eval(&visit, &e);
+                        }
+                        g.tree.release_collisions();
+                    });
                 });
             }
             Ok(())

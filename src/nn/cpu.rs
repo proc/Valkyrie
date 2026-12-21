@@ -1,10 +1,33 @@
-//! Plain f32 CPU execution of the network graph. Slow, but simple enough to trust: the tests use
-//! it as the reference for the GPU backend, and it works on machines without a usable GPU.
+//! Plain f32 CPU execution of the network graph. Uses Apple's Accelerate framework (AMX) for
+//! matrix products on macOS and `matrixmultiply` elsewhere; doubles as the reference for the GPU
+//! backend in the tests and works on machines without a usable GPU.
 use super::backend::{Backend, Evals, NetInfo, OUT_MLH, OUT_STRIDE, OUT_VALUE};
 use super::encoder::Planes;
 use super::graph::{Act, Graph, Op};
+use crate::util::fast_pool;
 use anyhow::Result;
 use rayon::prelude::*;
+
+#[cfg(target_os = "macos")]
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn cblas_sgemm(
+        order: i32,
+        trans_a: i32,
+        trans_b: i32,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        b: *const f32,
+        ldb: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
 
 pub struct CpuBackend {
     graph: Graph,
@@ -27,6 +50,34 @@ fn matmul(a: &[f32], w: &[f32], k: usize, n: usize) -> Vec<f32> {
     let m = a.len() / k;
     assert_eq!(w.len(), n * k);
     let mut out = vec![0.0; m * n];
+    if m == 0 || n == 0 || k == 0 {
+        return out;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: `a`, `w` and `out` hold `m * k`, `n * k` and `m * n` contiguous f32s with positive
+    // leading dimensions matching row-major `A (NoTrans) * W^T (Trans)`.
+    unsafe {
+        const ROW_MAJOR: i32 = 101;
+        const NO_TRANS: i32 = 111;
+        const TRANS: i32 = 112;
+        cblas_sgemm(
+            ROW_MAJOR,
+            NO_TRANS,
+            TRANS,
+            m as i32,
+            n as i32,
+            k as i32,
+            1.0,
+            a.as_ptr(),
+            k as i32,
+            w.as_ptr(),
+            k as i32,
+            0.0,
+            out.as_mut_ptr(),
+            n as i32,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: the slices cover exactly the m*k, k*n and m*n elements addressed by these strides.
     unsafe {
         matrixmultiply::sgemm(
@@ -197,16 +248,16 @@ impl Backend for CpuBackend {
         &self.info
     }
     fn device(&self) -> String {
-        format!("CPU, {} threads", rayon::current_num_threads())
+        format!("CPU, {} threads", fast_pool().current_num_threads())
     }
     fn max_batch(&self) -> usize {
         256
     }
     fn preferred_batch(&self) -> usize {
-        rayon::current_num_threads()
+        fast_pool().current_num_threads()
     }
     fn evaluate(&self, batch: &[Planes]) -> Result<Evals> {
-        let rows: Vec<Vec<f32>> = batch.par_iter().map(|p| self.run(p)).collect();
+        let rows: Vec<Vec<f32>> = fast_pool().install(|| batch.par_iter().map(|p| self.run(p)).collect());
         Ok(Evals::new(rows.concat(), self.graph.wdl))
     }
 }

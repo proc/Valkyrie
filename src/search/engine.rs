@@ -7,7 +7,7 @@ use super::tree::{Context, Edge, Outcome, State, Tree, Visit};
 use crate::chess::{Board, Color, History, Move};
 use crate::nn::{Backend, Planes};
 use crate::syzygy::Tablebases;
-use crate::util::Rng;
+use crate::util::{Rng, fast_pool, promote_current_thread};
 use parking_lot::{Condvar, Mutex};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -326,25 +326,28 @@ impl Drop for Engine {
 /// A leaf waiting for the network.
 pub(crate) struct Pending {
     pub visit: Visit,
-    pub planes: Box<Planes>,
+    pub planes: Planes,
     pub moves: Vec<(Move, u16)>,
     pub key: u64,
 }
 
-/// Extends leaves in parallel when there are enough of them to pay for the hand-over.
+/// Extends leaves in parallel on the Performance-core pool when there are enough of them to pay
+/// for the hand-over.
 fn extend_all(ctx: &Context, history: &History, visits: &[Visit]) -> Vec<Outcome> {
     const CHUNK: usize = 16;
     if visits.len() <= CHUNK {
         let mut h = history.clone();
         return visits.iter().map(|v| ctx.extend(&mut h, &v.moves)).collect();
     }
-    visits
-        .par_chunks(CHUNK)
-        .flat_map_iter(|c| {
-            let mut h = history.clone();
-            c.iter().map(|v| ctx.extend(&mut h, &v.moves)).collect::<Vec<_>>()
-        })
-        .collect()
+    fast_pool().install(|| {
+        visits
+            .par_chunks(CHUNK)
+            .flat_map_iter(|c| {
+                let mut h = history.clone();
+                c.iter().map(|v| ctx.extend(&mut h, &v.moves)).collect::<Vec<_>>()
+            })
+            .collect()
+    })
 }
 
 impl Shared {
@@ -373,6 +376,7 @@ impl Shared {
     }
 
     fn worker(&self, limit: Option<Duration>) {
+        promote_current_thread();
         if let Err(e) = self.work(limit) {
             self.error.lock().get_or_insert(format!("{e:#}"));
             self.stop.store(true, Relaxed);
@@ -391,6 +395,8 @@ impl Shared {
         /// Smaller batches at the end of the search are not worth the trouble.
         const MIN_LAST_BATCH: usize = 4;
         let batch = self.batch_size();
+        let mut pending: Vec<Pending> = Vec::with_capacity(batch);
+        let mut planes: Vec<Planes> = Vec::with_capacity(batch);
         // At least one round always runs, so that even an immediate `stop` gets a sensible move.
         let mut first = true;
         while first || !self.stop.load(Relaxed) {
@@ -401,7 +407,8 @@ impl Shared {
             }
             let batch = batch.min(in_time.max(MIN_LAST_BATCH));
             first = false;
-            let mut pending: Vec<Pending> = Vec::with_capacity(batch);
+            pending.clear();
+            planes.clear();
             // Leaves answered by the cache or the rules free up room for more, so go round again.
             for _ in 0..4 {
                 let mut visits = Vec::new();
@@ -431,8 +438,9 @@ impl Shared {
                             t.apply_terminal(&visit, wl, state);
                         }
                         Outcome::Cached(e) => t.apply_eval(&visit, &e),
-                        Outcome::NeedsEval { planes, moves, key } => {
-                            pending.push(Pending { visit, planes, moves, key })
+                        Outcome::NeedsEval { planes: p, moves, key } => {
+                            planes.push(p);
+                            pending.push(Pending { visit, planes: p, moves, key });
                         }
                     }
                 }
@@ -452,7 +460,6 @@ impl Shared {
                 std::thread::sleep(Duration::from_micros(200));
                 continue;
             }
-            let planes: Vec<Planes> = pending.iter().map(|p| *p.planes).collect();
             let submitted = Instant::now();
             self.load.lock().submit(planes.len());
             let result = self.backend.evaluate(&planes);
@@ -466,8 +473,13 @@ impl Shared {
                     return Err(e);
                 }
             };
-            let finished: Vec<_> =
-                pending.iter().enumerate().map(|(i, p)| ctx.finish(&evals, i, &p.moves, p.key)).collect();
+            let finished: Vec<_> = if pending.len() > 32 {
+                fast_pool().install(|| {
+                    pending.par_iter().enumerate().map(|(i, p)| ctx.finish(&evals, i, &p.moves, p.key)).collect()
+                })
+            } else {
+                pending.iter().enumerate().map(|(i, p)| ctx.finish(&evals, i, &p.moves, p.key)).collect()
+            };
             {
                 let mut t = self.tree.lock();
                 for (p, e) in pending.iter().zip(&finished) {
@@ -504,7 +516,7 @@ impl Shared {
         let budget = self.budget(board.stm, ply);
         let limit = budget.map(|b| b.maximum);
         std::thread::scope(|s| {
-            for _ in 0..self.params.threads.clamp(1, 8) {
+            for _ in 0..self.params.threads.clamp(1, 32) {
                 s.spawn(|| self.worker(limit));
             }
             let mut last_report = Instant::now();
@@ -626,7 +638,7 @@ impl Shared {
         let ranked = t.ranked(t.root, self.params.draw_score);
         let Some(best) = ranked.first().and_then(|e| t.child(e)) else { return false };
         if let Some(mate) = l.mate {
-            if best.proven() == Some(1) && best.m / 2.0 + 1.0 <= mate as f32 {
+            if matches!(best.exact_mate(), Some((1, plies)) if plies / 2 < mate as i32) {
                 return true;
             }
         }
@@ -682,11 +694,10 @@ impl Shared {
             .enumerate()
             .filter_map(|(i, e)| {
                 let c = t.child(e).filter(|c| c.n > 0)?;
-                let plies = c.m.round() as i32;
-                // Tablebase results carry no distance to mate.
-                let mate = match c.proven() {
-                    Some(1) if tbhits == 0 => Some(plies / 2 + 1),
-                    Some(-1) if tbhits == 0 => Some(-(plies + 1) / 2),
+                // Tablebase proofs carry no exact distance to mate.
+                let mate = match c.exact_mate() {
+                    Some((1, plies)) => Some(plies / 2 + 1),
+                    Some((-1, plies)) => Some(-(plies + 1) / 2),
                     _ => None,
                 };
                 Some(MoveInfo {

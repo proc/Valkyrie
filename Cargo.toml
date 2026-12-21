@@ -30,7 +30,6 @@ anyhow = "1"
 bytemuck = { version = "1", features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 flate2 = "1"
 half = "2"
-matrixmultiply = "0.3"
 parking_lot = "0.12"
 prost = "0.14"
 rayon = "1"
@@ -44,6 +43,7 @@ pollster = "0.4"
 wgpu = "30.0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
+matrixmultiply = "0.3"
 cudarc = { version = "0.19.10", default-features = false, features = [
     "std",
     "driver",
@@ -55,8 +55,8 @@ cudarc = { version = "0.19.10", default-features = false, features = [
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 debug = 1
 
 [profile.dev]

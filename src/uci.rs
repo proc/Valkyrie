@@ -65,7 +65,7 @@ const OPTIONS: &[&str] = &[
     "GpuId type spin default -1 min -1 max 64",
     "PolicyHead type combo default vanilla var vanilla var optimistic var soft var opponent",
     "ValueHead type combo default winner var winner var q var st",
-    "Threads type spin default 2 min 1 max 8",
+    "Threads type spin default 2 min 1 max 32",
     "MinibatchSize type spin default 0 min 0 max 4096",
     "BatchDivisor type spin default 8 min 1 max 1000000",
     "CollisionDivisor type spin default 64 min 1 max 1000000",
@@ -136,7 +136,7 @@ impl Config {
                     (self.backend.max_batch, effect) = (p.minibatch, Effect::Network);
                 }
             }
-            "threads" => p.threads = num(value, 1, 8)?,
+            "threads" => p.threads = num(value, 1, 32)?,
             "batchdivisor" => p.batch_divisor = num(value, 1, 1_000_000)?,
             "collisiondivisor" => p.collision_divisor = num(value, 1, 1_000_000)?,
             "nncachesize" => (self.cache, effect) = (num(value, 0, 100_000_000)?, Effect::Cache),

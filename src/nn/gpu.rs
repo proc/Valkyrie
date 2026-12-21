@@ -3,7 +3,7 @@ use super::backend::{Backend, BackendKind, BackendOptions, Evals, NetInfo, OUT_S
 use super::encoder::Planes;
 use super::graph::{Act, Graph};
 use super::lower::lower;
-use super::shaders::{self, Bias, GEMM_WG, TILE_ROWS};
+use super::shaders::{self, Bias, CoopTile, GEMM_WG, TILE_ROWS};
 use anyhow::{Context, Result, anyhow, ensure};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
@@ -42,10 +42,15 @@ impl Dispatch {
 }
 
 /// Per-request buffers; several requests can be in flight while sharing the working tensors.
+/// On Apple Silicon unified memory (`MAPPABLE_PRIMARY_BUFFERS`), `input` and `staging` are bound
+/// directly to the input/output compute shaders with zero intermediate blit copies.
 struct Slot {
     input: wgpu::Buffer,
+    input_mapped: bool,
+    host_input: Vec<u32>,
     bind: wgpu::BindGroup,
     staging: wgpu::Buffer,
+    output_bind: Option<wgpu::BindGroup>,
 }
 
 pub struct GpuBackend {
@@ -54,9 +59,11 @@ pub struct GpuBackend {
     info: NetInfo,
     adapter: String,
     wdl: bool,
+    mappable: bool,
     max_batch: usize,
     preferred_batch: usize,
     input_pipeline: wgpu::ComputePipeline,
+    output_pipeline: Option<(wgpu::ComputePipeline, u32)>,
     dispatches: Vec<Dispatch>,
     output: wgpu::Buffer,
     slots: Mutex<Vec<Slot>>,
@@ -81,8 +88,9 @@ fn instance() -> wgpu::Instance {
 pub struct Compiler<'a> {
     device: &'a wgpu::Device,
     pub(super) f16: bool,
-    /// Use 8x8 subgroup matrices for matmuls whose shape allows it.
+    /// Use 8x8 subgroup matrices for matmuls and attention whose shape allows it.
     coop: bool,
+    subgroup: bool,
     pub(super) cap: usize,
     pipelines: HashMap<String, wgpu::ComputePipeline>,
     dispatches: Vec<Dispatch>,
@@ -90,6 +98,7 @@ pub struct Compiler<'a> {
     pub(super) free: Vec<(u64, wgpu::Buffer)>,
     pub(super) macs: f64,
     pub(super) label: String,
+    output_inputs: Vec<wgpu::Buffer>,
 }
 
 impl Compiler<'_> {
@@ -235,9 +244,9 @@ impl Compiler<'_> {
         });
     }
 
-    /// Tile size for the cooperative matmul, if it applies.
-    fn coop_tile(&self, k: usize, n: usize, rows: usize) -> Option<(usize, usize)> {
-        shaders::coop_tile(self.f16, k, n, rows).filter(|_| self.coop)
+    /// Tile plan for the cooperative matmul, if it applies.
+    fn coop_tile(&self, points: usize, k: usize, n: usize, rows: usize) -> Option<CoopTile> {
+        shaders::coop_tile(self.f16, points, k, n, rows).filter(|_| self.coop)
     }
 
     /// `points` matrices of `w(point, out, in)` in the block layout the matmul shader expects.
@@ -250,9 +259,9 @@ impl Compiler<'_> {
         w: impl Fn(usize, usize, usize) -> f32 + Sync,
     ) -> wgpu::Buffer {
         use rayon::prelude::*;
-        if let Some((_, tc)) = self.coop_tile(k, n, rows) {
+        if let Some(tile) = self.coop_tile(points, k, n, rows) {
             let mut data = vec![0.0f32; points * k * n];
-            let (width, panels) = (8 * tc, n / (8 * tc));
+            let (width, panels) = (8 * tile.tc, n / (8 * tile.tc));
             data.par_chunks_mut(width * k).enumerate().for_each(|(i, panel)| {
                 for (j, v) in panel.iter_mut().enumerate() {
                     *v = w(i / panels, i % panels * width + j % width, j / width);
@@ -292,20 +301,78 @@ impl Compiler<'_> {
         self.label = format!(
             "matmul {rows}x{k}x{n}{}{}",
             if points > 1 { " x36" } else { "" },
-            if self.coop_tile(k, n, rows).is_some() { "" } else { " (portable)" }
+            if self.coop_tile(points, k, n, rows).is_some() { "" } else { " (portable)" }
         );
         const BLOCK: usize = 1024;
-        let block = (points == 1 && rows > 1 && n > BLOCK && n % BLOCK == 0).then_some(BLOCK);
+        let block = (points == 1 && n > BLOCK && n % BLOCK == 0).then_some(BLOCK);
         let (width, depth) = block.map_or((n, points), |b| (b, n / b));
-        let (src, cols, wg, tile_rows) = if let Some((tr, tc)) = self.coop_tile(k, n, rows) {
-            let src = shaders::gemm_coop(self.f16, k, n, rows * self.cap, (tr, tc), block, bias, act);
-            (src, width / (8 * tc), (1, 1), 8 * tr)
+        let (src, cols, wg, tile_rows) = if let Some(tile) = self.coop_tile(points, k, n, rows) {
+            let src = shaders::gemm_coop(self.f16, k, n, rows * self.cap, tile, block, bias, act);
+            (src, width / (8 * tile.tc), (1, 1), 8 * tile.tr)
         } else {
             let src = shaders::gemm(self.f16, k4, n4, rows * self.cap, block, bias, act);
             (src, width.div_ceil(4), GEMM_WG, TILE_ROWS)
         };
         let bufs: Vec<&wgpu::Buffer> = [Some(x), Some(w), b.map(|b| b.0), Some(o)].into_iter().flatten().collect();
         self.grid3(src, &bufs, cols, wg, rows, tile_rows, depth);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn norm(
+        &mut self,
+        x: &wgpu::Buffer,
+        params: &wgpu::Buffer,
+        skip: Option<&wgpu::Buffer>,
+        o: &wgpu::Buffer,
+        rows: usize,
+        c4: usize,
+        alpha: f32,
+        eps: f32,
+    ) {
+        let s = shaders::norm(self.f16, c4, skip.is_some(), alpha, eps, self.subgroup);
+        match skip {
+            Some(k) => self.line(s, &[x, params, k, o], rows, 1),
+            None => self.line(s, &[x, params, o], rows, 1),
+        }
+    }
+
+    pub(super) fn attention(
+        &mut self,
+        qkv: &wgpu::Buffer,
+        bias: Option<&wgpu::Buffer>,
+        o: &wgpu::Buffer,
+        c4: usize,
+        heads: usize,
+    ) {
+        let d4 = c4 / heads;
+        let bufs: Vec<&wgpu::Buffer> = [Some(qkv), bias, Some(o)].into_iter().flatten().collect();
+        if self.coop && d4 % 2 == 0 && d4 <= 8 {
+            let s = shaders::attention_coop(self.f16, c4, heads, bias.is_some());
+            self.grid(s, &bufs, heads, (1, 1), 1, 1);
+        } else {
+            let s = shaders::attention(self.f16, c4, heads, bias.is_some());
+            self.grid(s, &bufs, heads, (4, 16), 64, 1);
+        }
+    }
+
+    pub(super) fn output(
+        &mut self,
+        policy: &wgpu::Buffer,
+        value: &wgpu::Buffer,
+        mlh: Option<&wgpu::Buffer>,
+        map: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        policy4: usize,
+    ) {
+        let src = shaders::output(self.f16, policy4, OUT_STRIDE, mlh.is_some());
+        let mut inputs = vec![policy.clone(), value.clone(), map.clone()];
+        if let Some(m) = mlh {
+            inputs.push(m.clone());
+        }
+        let mut refs: Vec<&wgpu::Buffer> = inputs.iter().collect();
+        refs.push(out);
+        self.grid(src, &refs, OUT_STRIDE, (8, 8), 1, 1);
+        self.output_inputs = inputs;
     }
 }
 
@@ -325,9 +392,13 @@ impl GpuBackend {
         let coop = adapter.features().contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
             && adapter.get_info().backend == wgpu::Backend::Metal
             && opts.kind != BackendKind::GpuPortable;
+        let subgroup = adapter.features().contains(wgpu::Features::SUBGROUP);
+        let mappable = adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let mut features = wgpu::Features::empty();
         features.set(wgpu::Features::SHADER_F16, f16);
         features.set(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, coop);
+        features.set(wgpu::Features::SUBGROUP, subgroup);
+        features.set(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS, mappable);
         features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("valkyrie"),
@@ -351,39 +422,64 @@ impl GpuBackend {
             device: &device,
             f16,
             coop,
+            subgroup,
             cap,
             pipelines: HashMap::new(),
             dispatches: vec![],
             free: vec![],
             macs: 0.0,
             label: String::new(),
+            output_inputs: vec![],
         };
 
         let input_pipeline = c.pipeline(shaders::input(f16, IN_STRIDE));
         let (tensors, output) = lower(&mut c, &graph);
+        let output_dispatch = c.dispatches.last().expect("graph has an output dispatch");
+        let output_pipeline = mappable.then(|| (output_dispatch.pipeline.clone(), output_dispatch.x));
         let slots = (0..SLOTS)
             .map(|_| {
                 let input = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: (cap * IN_STRIDE * 4) as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
+                    usage: if mappable {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_WRITE
+                    } else {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                    },
+                    mapped_at_creation: mappable,
                 });
                 let staging = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: (cap * OUT_STRIDE * 4) as u64,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    usage: if mappable {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ
+                    } else {
+                        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST
+                    },
                     mapped_at_creation: false,
                 });
-                Slot { bind: c.bind(&input_pipeline, &[&input, &tensors[0]]), input, staging }
+                let output_bind = output_pipeline.as_ref().map(|(pipe, _)| {
+                    let mut bufs: Vec<&wgpu::Buffer> = c.output_inputs.iter().collect();
+                    bufs.push(&staging);
+                    c.bind(pipe, &bufs)
+                });
+                Slot {
+                    bind: c.bind(&input_pipeline, &[&input, &tensors[0]]),
+                    input,
+                    input_mapped: mappable,
+                    host_input: vec![0; cap * IN_STRIDE],
+                    staging,
+                    output_bind,
+                }
             })
             .collect();
         let dispatches = std::mem::take(&mut c.dispatches);
-        // Small networks need large batches to keep the GPU busy; big ones already do with less.
+        // Small networks need large batches to keep the GPU busy; large transformers saturate
+        // Apple Silicon GPUs by 64 positions without inflating MCTS batch latency.
         let preferred_batch = match c.macs {
             m if m < 1e8 => 256,
-            m if m < 1e9 => 192,
-            _ => 128,
+            m if m < 1e9 => 128,
+            _ => 64,
         };
         drop(c);
         let a = adapter.get_info();
@@ -392,9 +488,11 @@ impl GpuBackend {
             info,
             adapter: format!("{} ({:?}, {})", a.name, a.backend, if f16 { "f16" } else { "f32" }),
             wdl: graph.wdl,
+            mappable,
             max_batch: cap,
             preferred_batch: preferred_batch.min(cap),
             input_pipeline,
+            output_pipeline,
             dispatches,
             output,
             slots: Mutex::new(slots),
@@ -466,36 +564,75 @@ impl GpuBackend {
         Ok(totals)
     }
 
-    fn run(&self, slot: &Slot, batch: &[Planes]) -> Result<Evals> {
-        let mut words = vec![0u32; batch.len() * IN_STRIDE];
+    fn encode_inputs(words: &mut [u32], batch: &[Planes]) {
         for (w, p) in words.chunks_mut(IN_STRIDE).zip(batch) {
-            for (i, m) in p.masks.iter().enumerate() {
-                w[2 * i] = *m as u32;
-                w[2 * i + 1] = (*m >> 32) as u32;
+            for (i, &m) in p.masks.iter().enumerate() {
+                w[2 * i] = m as u32;
+                w[2 * i + 1] = (m >> 32) as u32;
             }
             w[224] = p.rule50.to_bits();
+            w[225..IN_STRIDE].fill(0);
         }
-        self.queue.write_buffer(&slot.input, 0, bytemuck::cast_slice(&words));
+    }
+
+    fn run(&self, slot: &mut Slot, batch: &[Planes]) -> Result<Evals> {
+        let words = &mut slot.host_input[..batch.len() * IN_STRIDE];
+        Self::encode_inputs(words, batch);
+        let in_bytes = (words.len() * 4) as u64;
+        if self.mappable {
+            if !slot.input_mapped {
+                let (tx, rx) = std::sync::mpsc::channel();
+                slot.input.slice(..).map_async(wgpu::MapMode::Write, move |r| drop(tx.send(r)));
+                self.device.poll(wgpu::PollType::wait_indefinitely())?;
+                rx.recv().context("GPU device lost")??;
+                slot.input_mapped = true;
+            }
+            slot.input.slice(..in_bytes).get_mapped_range_mut()?.copy_from_slice(bytemuck::cast_slice(words));
+            slot.input.unmap();
+            slot.input_mapped = false;
+        } else {
+            self.queue.write_buffer(&slot.input, 0, bytemuck::cast_slice(words));
+        }
+
         let n = batch.len() as u32;
+        let bytes = (batch.len() * OUT_STRIDE * 4) as u64;
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.input_pipeline);
             pass.set_bind_group(0, &slot.bind, &[]);
             pass.dispatch_workgroups(n, 1, 1);
-            for d in &self.dispatches {
-                d.record(&mut pass, n);
+            if let (Some((out_pipe, out_x)), Some(out_bind)) = (&self.output_pipeline, &slot.output_bind) {
+                for d in &self.dispatches[..self.dispatches.len() - 1] {
+                    d.record(&mut pass, n);
+                }
+                pass.set_pipeline(out_pipe);
+                pass.set_bind_group(0, out_bind, &[]);
+                pass.dispatch_workgroups(*out_x, n.div_ceil(8), 1);
+            } else {
+                for d in &self.dispatches {
+                    d.record(&mut pass, n);
+                }
             }
         }
-        let bytes = (batch.len() * OUT_STRIDE * 4) as u64;
-        enc.copy_buffer_to_buffer(&self.output, 0, &slot.staging, 0, bytes);
+        if !self.mappable {
+            enc.copy_buffer_to_buffer(&self.output, 0, &slot.staging, 0, bytes);
+        }
         let index = self.queue.submit([enc.finish()]);
         let view = slot.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         view.map_async(wgpu::MapMode::Read, move |r| drop(tx.send(r)));
+        let in_rx = self.mappable.then(|| {
+            let (itx, irx) = std::sync::mpsc::channel();
+            slot.input.slice(..).map_async(wgpu::MapMode::Write, move |r| drop(itx.send(r)));
+            irx
+        });
         self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None })?;
         // Another thread's poll may be the one that runs the callback, so wait for it here.
         let mapped = rx.recv().context("GPU device lost")?;
+        if let Some(irx) = in_rx {
+            slot.input_mapped = irx.recv().is_ok_and(|r| r.is_ok());
+        }
         self.check()?;
         mapped?;
         let data = bytemuck::pod_collect_to_vec(&view.get_mapped_range()?);
@@ -522,7 +659,7 @@ impl Backend for GpuBackend {
     }
     fn evaluate(&self, batch: &[Planes]) -> Result<Evals> {
         ensure!(!batch.is_empty() && batch.len() <= self.max_batch, "batch of {} positions", batch.len());
-        let slot = {
+        let mut slot = {
             let mut slots = self.slots.lock();
             loop {
                 match slots.pop() {
@@ -531,7 +668,7 @@ impl Backend for GpuBackend {
                 }
             }
         };
-        let result = self.run(&slot, batch);
+        let result = self.run(&mut slot, batch);
         self.slots.lock().push(slot);
         self.slot_free.notify_one();
         result
